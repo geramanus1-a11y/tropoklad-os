@@ -27,7 +27,12 @@ sealed class FakeRoom : IRoom
     public static Thing T(string kind, string name, string text = "", string exe = Note, bool password = false, int y = 100) => new(exe, kind, "", name, new Rectangle(100, y, 80, 30), password) { Text = text };
 
     public Rectangle Screen => new(0, 0, 1920, 1080);
-    public View Look() => new() { Exe = Exe, Title = "Окно", Things = Things.ToList(), Area = new Rectangle(0, 0, 1000, 1000), Picture = Exe == "" ? new byte[0] : new byte[] { 1, 2, 3 }, Open = new[] { "notepad", "chrome" } };
+    public View Look(bool allowPicture, bool forcePicture)
+    {
+        var view = new View { Exe = Exe, Title = "Окно", Things = Things.ToList(), Area = new Rectangle(0, 0, 1000, 1000), Open = new[] { "notepad", "chrome" } };
+        if (Room.PictureWanted(view, allowPicture, forcePicture)) view.Picture = new byte[] { 1, 2, 3 };
+        return view;
+    }
     /// <summary>Программы компьютера понарошку. Пусто: открывается всё.</summary>
     public Apps? Shelf;
     public Result Start(string app)
@@ -646,6 +651,24 @@ static class MalyshTests
             var w = Work(Page(false), "скопируй", copy, paste);
             Same("клавиша:ctrl+c", string.Join("|", w.Room.Did));
             Has("ничего не выделено", w.Talk[1]);
+        });
+
+        check("агент: снимки по необходимости, координаты только после снимка", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note, Things = new() {
+                FakeRoom.T("Button", "Один"), FakeRoom.T("Button", "Два"), FakeRoom.T("Button", "Три") } };
+            var w = Work(room, "посмотри", Say(Do("click_at", ("x", 500), ("y", 500), ("what", "Другое"))),
+                Say(Do("picture")), Say(Do("human", ("why", "готово"))));
+            Same(0, w.Room.Did.Count);
+            No("image_url", w.Talk[0]);
+            Has("снимка нет", w.Talk[1]);
+            Has("image_url", w.Talk[2]);
+            Same(false, Room.CanDraw(7680, 4320));
+            Same(true, Room.CanDraw(3840, 2160));
+            Same(false, Room.CanDraw(int.MaxValue, int.MaxValue));
+            var password = new View { Exe = FakeRoom.Note, Area = new Rectangle(0, 0, 1000, 1000),
+                Things = new() { FakeRoom.T("Edit", "Пароль", password: true) } };
+            Same(false, Room.PictureWanted(password, true, true));
         });
 
         check("агент: модель без картинок работает по списку", () =>

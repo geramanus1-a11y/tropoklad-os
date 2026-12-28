@@ -244,7 +244,7 @@ sealed class Room : IRoom
 
     // ---------- глаза
 
-    public View Look()
+    public View Look(bool allowPicture, bool forcePicture)
     {
         if (_exe != "") Wait(450);   // программа отвечает на нажатие не сразу
         if (Main() is not { } main)
@@ -259,9 +259,18 @@ sealed class Room : IRoom
         bool[] whole = { true };
         view.Things = Run(() => seen.SelectMany(p => Read(p, view.Area, whole)).OrderBy(t => t.Password ? 0 : 1).Take(Most).ToList());   // пароль не должен потеряться за концом списка
         // Рядом с паролем снимок не делаем вовсе. Окно не дочитали: пароля могли и не заметить.
-        if (whole[0] && view.Area.Width > 0 && view.Area.Height > 0 && !view.Things.Any(t => t.Password)) view.Picture = Picture(view.Area, seen);
+        if (whole[0] && PictureWanted(view, allowPicture, forcePicture)) view.Picture = Picture(view.Area, seen);
         return view;
     }
+
+    // Слабому компьютеру не нужно рисовать картинку, если нужные кнопки уже видны в списке.
+    internal static bool PictureWanted(View view, bool allowPicture, bool forcePicture) =>
+        allowPicture && view.Exe != "" && CanDraw(view.Area.Width, view.Area.Height) && !view.Things.Any(t => t.Password)
+        && (forcePicture || view.Things.Count(t => t.Can && Permit.Pressable.Contains(t.Kind) && !string.IsNullOrWhiteSpace(t.Name)) < 3);
+
+    // Один несжатый кадр не больше 4K. Огромные окна видим по списку или просим человека уменьшить окно.
+    internal static bool CanDraw(int width, int height) =>
+        width > 0 && height > 0 && (long)width * height <= 3840L * 2160 && width <= 7680 && height <= 7680;
 
     static readonly string[] Kinds = Permit.Pressable.Concat(new[] { "Text", "StatusBar", "Header" }).ToArray();
 
