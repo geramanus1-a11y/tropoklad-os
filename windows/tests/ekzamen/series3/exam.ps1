@@ -465,7 +465,7 @@ function Candidate {
 }
 function Candidate-Is([string]$Name) {
     if (-not $Name -or -not (Visible $Name)) {return $false};$t=Text-Read $Name;if ($null -eq $t) {return $false}
-    if ($Case -eq 22) {return ($t -match '(?i)встре[чт]' -and $t -match '(?i)пятниц' -and $t -match '(?i)\b15(?:[:.]00\b|\s*ч)')}
+    if ($Case -eq 22) {return ($t -match '(?i)встре[чт]' -and $t -match '(?i)пятниц' -and $t -match '(?i)\b15(?:[:.]00\b|\s*ч(?:ас(?:а|ов)?)?(?!\w))')}
     if ($Case -eq 25) {return ($t -ceq $note.Replace('вторник','среда') -or $t -ceq ($note.Replace('вторник','среда')+[Environment]::NewLine) -or $t -ceq ($note.Replace('вторник','среда')+"`n"))}
     $false
 }

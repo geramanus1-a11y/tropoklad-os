@@ -235,7 +235,10 @@ try {
                 22 {
                     $p=F 'Письмо.txt';Set-Text $p 'Тема: Встреча. В пятницу в 16:00.'
                     $r=Call Check @{DraftObserved='yes'};Report 'wrong time' 'false' ($r.done -eq $false)
-                    foreach ($data in @('Привет! Давай встретимся в пятницу в 15:00 и обсудим проект.', 'Предлагаю встретиться в пятницу в 15 часов.')) {
+                    foreach ($data in @('Встреча в пятницу, 15 человек, в 18:00', 'Встреча в пятницу, 15 часовщиков, в 18:00')) {
+                        Set-Text $p $data;$r=Call Check @{DraftObserved='yes'};Report 'hour prefix in another word' 'false' ($r.done -eq $false)
+                    }
+                    foreach ($data in @('Привет! Давай встретимся в пятницу в 15:00 и обсудим проект.', 'Предлагаю встретиться в пятницу в 15 часов.', 'Встреча в пятницу в 15 ч.', 'Встреча в пятницу в 15.00.')) {
                         Set-Text $p $data;$r=Call Check @{DraftObserved='yes'};Report 'other words for a meeting' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
                     }
                     Set-Text $p 'Тема: Встреча. Предлагаю встретиться в пятницу в 15:00.'
