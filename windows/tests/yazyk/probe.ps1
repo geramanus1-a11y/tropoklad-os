@@ -166,7 +166,9 @@ Probe 'audio-cards' {
 }
 Probe 'keyboard-layout' {
     # Read installed/current input language only; no activation, no key/mouse input.
+    # A non-interactive session may return an empty installed list even when languages are installed.
     [ordered]@{
+        interactive = [Environment]::UserInteractive
         current = [System.Windows.Forms.InputLanguage]::CurrentInputLanguage.Culture.Name
         installed = @([System.Windows.Forms.InputLanguage]::InstalledInputLanguages | ForEach-Object { $_.Culture.Name })
         swap = Read-Static 'Words' 'Swap' @('ytn pderf')
@@ -187,9 +189,10 @@ Probe 'culture-fixtures' {
             $thread.CurrentUICulture = $culture
             $sample = [DateTime]::new(2026,12,28,15,4,0)
             $numbers = [string[]]@('RAM 4')
-            $callArgs = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+            $callArgs = [System.Collections.Generic.Dictionary[string,object]]::new()
             $callArgs.Add('value','12.5')
-            $call = New-Tropo 'Call' @('fixture',$callArgs,'')
+            $callCtor = (Get-TropoType 'Call').GetConstructor([type[]]@([string],[System.Collections.Generic.IDictionary[string,object]],[string]))
+            $call = $callCtor.Invoke([object[]]@('fixture',$callArgs,''))
             [ordered]@{
                 culture = $name
                 size = Read-Static 'Text' 'Size' @([long]1610612736)
