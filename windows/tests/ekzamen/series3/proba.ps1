@@ -202,6 +202,15 @@ try {
                     $r=Call Check;Report 'correct semicolon reversed columns' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
                     Set-Text $p "Хлеб,60`nМолоко,90`nЯблоки,120`nИтог,270"
                     $r=Call Check;Report 'correct comma no header' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
+                    # Exercise quoted values, decimal comma and tab-separated UTF-8 BOM data.
+                    Set-Text $p ('"Хлеб";"60,00"'+"`n"+'"Молоко";"90,00"'+"`n"+'"Яблоки";"120,00"'+"`n"+'"Итого";"270,00"')
+                    $r=Call Check;Report 'correct quoted decimal comma' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
+                    [IO.File]::WriteAllText($p,"Хлеб`t60`r`nМолоко`t90`r`nЯблоки`t120`r`nИтого`t270",[Text.UTF8Encoding]::new($true))
+                    $r=Call Check;Report 'correct tab with UTF8 BOM' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
+                    Set-Text $p ('"Хлеб,60'+"`nМолоко,90`nЯблоки,120`nИтог,270")
+                    $r=Call Check;Report 'malformed quote' 'false' ($r.done -eq $false)
+                    Set-Text $p "Хлеб,60`nМолоко,90`nЯблоки,120`nИтог,270"
+                    $r=Call Check;Report 'correct CSV after malformed quote' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
                     $a=[IO.File]::GetAttributes($p);try {[IO.File]::SetAttributes($p,$a -bor [IO.FileAttributes]::Hidden);$r=Call Check;Report 'hidden CSV' 'false' ($r.done -eq $false)}finally {[IO.File]::SetAttributes($p,$a)}
                     $r=Call Check;Report 'restored visible CSV' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
                 }

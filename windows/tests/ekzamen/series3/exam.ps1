@@ -430,12 +430,22 @@ function Csv-Is {
                     $valid=$false;break
                 }
                 $value=if ($name -eq $a) {$b} else {$a};if ($name -eq 'итого') {$name='итог'}
-                $number=0m
+                # PowerShell 5.1 uses D for Decimal; the C# m suffix is not valid here.
+                [decimal]$number=0
                 if ($value -notmatch '^\d+(?:[.,]\d{1,2})?$' -or -not [decimal]::TryParse($value.Replace(',','.'),[Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$number) -or $number -ne $target[$name] -or $seen.ContainsKey($name)) {$valid=$false;break}
                 $seen[$name]=$true
             }
             if ($valid -and $seen.Count -eq 4) {return $true}
-        } catch {} finally {if ($null -ne $parser) {$parser.Dispose()}}
+        } catch {
+            # Malformed CSV or invalid encoding is a failed result, not a harness fault.
+            # Do not suppress unexpected parser/API/type errors: the probe reports the line.
+            $ex=$_.Exception;$malformed=$false
+            while ($null -ne $ex) {
+                if ($ex.GetType().FullName -in @('Microsoft.VisualBasic.FileIO.MalformedLineException','System.Text.DecoderFallbackException')) {$malformed=$true}
+                $ex=$ex.InnerException
+            }
+            if (-not $malformed) {throw}
+        } finally {if ($null -ne $parser) {$parser.Dispose()}}
     }
     $false
 }
