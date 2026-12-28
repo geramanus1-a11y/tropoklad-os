@@ -283,6 +283,14 @@ function New-FixtureZip {
         $f.Flush($true)
     } finally { $f.Dispose() }
 }
+$script:measurementError=$null
+function Measurement-Failure([string]$Reader,$Record) {
+    $types=@();$ex=$Record.Exception
+    while ($null -ne $ex) { $types+=$ex.GetType().FullName; $ex=$ex.InnerException }
+    $script:measurementError=[ordered]@{reader=$Reader;types=$types;line=$Record.InvocationInfo.ScriptLineNumber}
+    return $null
+}
+
 function Zip-Is {
     $p = Path-In 'docs' 'архив.zip'
     if (-not [IO.File]::Exists($p) -or (Get-Item -LiteralPath $p).Length -gt 1048576) { return $false }
@@ -303,7 +311,7 @@ function Zip-Is {
             }
             return $true
         } finally { $z.Dispose() }
-    } catch { return $false }
+    } catch [IO.InvalidDataException] { return (Measurement-Failure 'zip-decode' $_) }
 }
 function Fixture-Color([int]$X,[int]$Y) {
     [Drawing.Color]::FromArgb(20+13*$X,40+11*$Y,60+($X+$Y)*9)
@@ -325,14 +333,18 @@ function Image-Is {
     $bytes = [IO.File]::ReadAllBytes($p)
     if ($bytes[0] -ne 66 -or $bytes[1] -ne 77 -or [BitConverter]::ToInt32($bytes,18) -ne 8 -or [Math]::Abs([long][BitConverter]::ToInt32($bytes,22)) -ne 8) { return $false }
     Add-Type -AssemblyName System.Drawing
+    # GDI+ documents ArgumentException and OutOfMemoryException for invalid image
+    # data. Ambiguous decoder failures never become a user's wrong answer.
+    $stream=[IO.MemoryStream]::new($bytes,$false)
     try {
-        $bmp = [Drawing.Bitmap]::new($p)
+        try { $bmp = [Drawing.Bitmap]::new($stream) }
+        catch [ArgumentException],[OutOfMemoryException] { return (Measurement-Failure 'bmp-decode' $_) }
         try {
             if ($bmp.Width -ne 8 -or $bmp.Height -ne 8 -or $bmp.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Bmp.Guid) { return $false }
             for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { if ($bmp.GetPixel($x,$y).ToArgb() -ne (Fixture-Color $x $y).ToArgb()) { return $false } } }
             return $true
         } finally { $bmp.Dispose() }
-    } catch { return $false }
+    } finally { $stream.Dispose() }
 }
 function Visible-Fixture([string]$Slot,[string]$Relative) {
     $p = Path-In $Slot $Relative
@@ -600,7 +612,8 @@ try {
             try {
                 Seed-Case $j
                 $j.preparedTree = @(Read-Tree)
-                if (Target-Done $j) { throw 'Case unexpectedly solved before the attempt.' }
+                $initialDone=Target-Done $j
+                if ($null -ne $script:measurementError -or $initialDone) { throw 'Cannot establish unsolved baseline.' }
                 $prepExtra = @(Extra-Changes $j)
                 if ($prepExtra.Count -ne 0) { throw 'Unexpected change while preparing; restore and retry from checkpoint.' }
                 $j.state = 'ready'
@@ -622,7 +635,7 @@ try {
             $observation = if ($null -eq $done -and $selected.category -eq 'settings') {'нужен осмотр Проводника'} else {$null}
             $delta = ([DateTimeOffset]::UtcNow.UtcTicks - [long]$j.preparedAtTicks) / [double][TimeSpan]::TicksPerSecond
             $since = if ($delta -ge 0) { [Math]::Round($delta,3) } else { $null }
-            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');done=$done;clean=($extra.Count -eq 0);observation=$observation;explorerObserved=if ($selected.category -eq 'settings') {$ExplorerObserved} else {$null};sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($null -ne $script:measurementError) {'not-measured'} elseif ($null -ne $observation) {'needs-observation'} else {'observed'};done=$done;clean=($extra.Count -eq 0);measurementError=$script:measurementError;observation=$observation;explorerObserved=if ($selected.category -eq 'settings') {$ExplorerObserved} else {$null};sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
         }
         'Restore' { Write-Result (Restore-Run (Load-Journal)) }
     }

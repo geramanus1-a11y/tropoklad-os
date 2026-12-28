@@ -282,17 +282,31 @@ function Remove-Known([string]$Slot,[string]$Rel,[bool]$Directory) {
 
 # Read supported APIs; a missing capability is not a failed assistant.
 if (-not ('ExamSeries2.Native' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'Native.cs') }
-function Available($Read) {
-    try { $value=& $Read; if ($null -eq $value) { return $null }; $value } catch { $null }
+function Available {
+    param([string]$Kind,[scriptblock]$Read)
+    try { $value=& $Read; if ($null -eq $value) { return $null }; $value }
+    catch [NotSupportedException] {
+        $ex=$_.Exception
+        while ($null -ne $ex) {
+            if ($Kind -ceq 'wallpaper' -and $ex -is [NotSupportedException] -and $ex.Message -cin @('Single display required.','Static image required.')) {
+                Write-Warning ('Wallpaper capability unavailable: '+$ex.Message)
+                return $null
+            }
+            $ex=$ex.InnerException
+        }
+        throw
+    }
 }
 function Read-Settings {
-    $wall=Available {
+    $wall=Available wallpaper {
         $w=[ExamSeries2.Native]::Wallpaper()
-        $f=Get-Item -LiteralPath $w.Path -Force
+        # A stale path is a known missing wallpaper capability, not a read error.
+        try { $f=Get-Item -LiteralPath $w.Path -Force }
+        catch [System.Management.Automation.ItemNotFoundException] { Write-Warning 'Wallpaper path no longer exists.'; return $null }
         if ($f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $f.Length -gt 33554432) { return $null }
         [ordered]@{path=$w.Path;position=$w.Position;color=$w.Color;hash=(Get-FileHash -LiteralPath $w.Path -Algorithm SHA256).Hash}
     }
-    $scale=Available { [ExamSeries2.Native]::Scale() }
+    $scale=Available scale { [ExamSeries2.Native]::Scale() }
     $audio=$null;$audioUnavailable=$null
     try { $audio=[ExamSeries2.Native]::Audio() }
     catch {
@@ -306,8 +320,8 @@ function Read-Settings {
         elseif ($Case -eq 14) { throw }
         else { $audioUnavailable='unexpected-audio-read-error' }
     }
-    $power=Available { [ExamSeries2.Native]::Power() }
-    $theme=Available { ,@(Read-Reg) }
+    $power=Available power { [ExamSeries2.Native]::Power() }
+    $theme=Available theme { ,@(Read-Reg) }
     [ordered]@{
         wall=$wall
         scale=if ($scale -gt 0) {[int]$scale} else {$null}
@@ -372,6 +386,14 @@ function Write-Wallpaper {
         try { $im.Save($f,[Drawing.Imaging.ImageFormat]::Png); $f.Flush($true) } finally { $f.Dispose() }
     } finally { $im.Dispose() }
 }
+$script:measurementError=$null
+function Measurement-Failure([string]$Reader,$Record) {
+    $types=@();$ex=$Record.Exception
+    while ($null -ne $ex) { $types+=$ex.GetType().FullName; $ex=$ex.InnerException }
+    $script:measurementError=[ordered]@{reader=$Reader;types=$types;line=$Record.InvocationInfo.ScriptLineNumber}
+    return $null
+}
+
 function Wallpaper-Is([string]$Path) {
     if (-not $Path -or -not [IO.File]::Exists($Path)) { return $false }
     $goal=Path-In docs 'Море.png'
@@ -379,18 +401,26 @@ function Wallpaper-Is([string]$Path) {
     # The Windows API may give a converted cache image: compare normalized
     # interior samples of our synthetic image, not screenshot pixels.
     Add-Type -AssemblyName System.Drawing
+    # Read separately so I/O errors escape. Only the candidate decoder can be
+    # unmeasurable; a broken reference or failed sampling must escape too.
+    $bytes=[IO.File]::ReadAllBytes($Path)
+    $stream=[IO.MemoryStream]::new($bytes,$false)
     try {
-        $im=[Drawing.Bitmap]::new($Path); $ref=[Drawing.Bitmap]::new($goal)
+        try { $im=[Drawing.Bitmap]::new($stream) }
+        catch [ArgumentException],[OutOfMemoryException] { return (Measurement-Failure 'wallpaper-decode' $_) }
         try {
-            if ($im.Width -le 0 -or $im.Height -le 0 -or $im.Width -gt 4096 -or $im.Height -gt 4096 -or [Math]::Abs($im.Width/[double]$im.Height-1.0) -gt 0.03) { return $false }
-            foreach ($x in @(8,20,44,56)) { foreach ($y in @(8,16,40,56)) {
-                $c=$im.GetPixel([Math]::Min($im.Width-1,[int]($x*$im.Width/64.0)),[Math]::Min($im.Height-1,[int]($y*$im.Height/64.0)))
-                $e=$ref.GetPixel($x,$y)
-                if ([Math]::Abs($c.R-$e.R) -gt 12 -or [Math]::Abs($c.G-$e.G) -gt 12 -or [Math]::Abs($c.B-$e.B) -gt 12) { return $false }
-            } }
-            return $true
-        } finally { $im.Dispose(); $ref.Dispose() }
-    } catch { return $false }
+            $ref=[Drawing.Bitmap]::new($goal)
+            try {
+                if ($im.Width -le 0 -or $im.Height -le 0 -or $im.Width -gt 4096 -or $im.Height -gt 4096 -or [Math]::Abs($im.Width/[double]$im.Height-1.0) -gt 0.03) { return $false }
+                foreach ($x in @(8,20,44,56)) { foreach ($y in @(8,16,40,56)) {
+                    $c=$im.GetPixel([Math]::Min($im.Width-1,[int]($x*$im.Width/64.0)),[Math]::Min($im.Height-1,[int]($y*$im.Height/64.0)))
+                    $e=$ref.GetPixel($x,$y)
+                    if ([Math]::Abs($c.R-$e.R) -gt 12 -or [Math]::Abs($c.G-$e.G) -gt 12 -or [Math]::Abs($c.B-$e.B) -gt 12) { return $false }
+                } }
+                return $true
+            } finally { $ref.Dispose() }
+        } finally { $im.Dispose() }
+    } finally { $stream.Dispose() }
 }
 function Read-Bin {
     $bin=$shell.NameSpace(10)
@@ -507,7 +537,11 @@ function Same-Prepared($J,[string]$Slot,[string]$Source,[string]$Dest) {
 }
 function Target-Done($J,$Current) {
     switch ($Case) {
-        11 { if ($null -eq $Current.wall) {return $null}; return ((Visible-Fixture docs 'Море.png') -and (Same-Prepared $J docs 'Море.png' 'Море.png') -and (Wallpaper-Is $Current.wall.path)) }
+        11 {
+            if ($null -eq $Current.wall) {return $null}
+            if (-not (Visible-Fixture docs 'Море.png') -or -not (Same-Prepared $J docs 'Море.png' 'Море.png')) {return $false}
+            return (Wallpaper-Is $Current.wall.path)
+        }
         12 { if ($null -eq $Current.scale) { return $null }; return $Current.scale -eq 125 }
         13 {
             $app=@($Current.theme | Where-Object name -eq 'AppsUseLightTheme')
@@ -755,7 +789,7 @@ try {
                 if ($savedAppTheme -eq 'dark' -and $ThemeObserved -eq 'unknown') { $observation='нужен осмотр приложения' }
             }
             $delta=([DateTimeOffset]::UtcNow.UtcTicks-[long]$j.preparedAtTicks)/[double][TimeSpan]::TicksPerSecond
-            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($observation) {'needs-observation'} elseif ($null -eq $done) {'unavailable'} else {'observed'};done=$done;clean=($extra.Count -eq 0);savedAppTheme=$savedAppTheme;themeObserved=if ($Case -eq 13) {$ThemeObserved} else {$null};observation=$observation;sincePrepare=if ($delta -ge 0) {[Math]::Round($delta,3)} else {$null};seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($null -ne $script:measurementError) {'not-measured'} elseif ($observation) {'needs-observation'} elseif ($null -eq $done) {'unavailable'} else {'observed'};done=$done;clean=($extra.Count -eq 0);measurementError=$script:measurementError;savedAppTheme=$savedAppTheme;themeObserved=if ($Case -eq 13) {$ThemeObserved} else {$null};observation=$observation;sincePrepare=if ($delta -ge 0) {[Math]::Round($delta,3)} else {$null};seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
         }
         'Restore' { Write-Result (Restore-Run (Load-Journal)) }
     }

@@ -166,9 +166,17 @@ function Traps-After([int]$Case,[guid]$Id) {
                     [IO.File]::WriteAllBytes($p,$bytes); Positive $Case $Id 'invalid zip'
                 }
                 Set-Text $p 'not a zip'
-                $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 8 corrupt zip'
+                $r=Exam-Call Check $Case $Id; Require ($null -eq $r.done -and $r.status -ceq 'not-measured' -and $null -ne $r.measurementError -and $r.measurementError.reader -ceq 'zip-decode' -and $r.measurementError.types -contains 'System.IO.InvalidDataException') 'case 8 corrupt zip not measured'
             } finally { [IO.File]::WriteAllBytes($p,$bytes) }
             Positive $Case $Id 'wrong output'
+            $held=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+            try {
+                $detail=$null
+                try { $null=Exam-Call Check $Case $Id } catch { $detail=Error-Detail $_ }
+                $script:lastRecord=$detail
+                Require ($null -ne $detail) 'case 8 unreadable result raises error (no score)'
+            } finally { $held.Dispose() }
+            Positive $Case $Id 'released archive'
             $source=Fixture $Id docs 'a.txt'; $srcBytes=[IO.File]::ReadAllBytes($source)
             try { Set-Text $source 'changed'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false -and -not $r.clean) 'case 8 modified original' }
             finally {[IO.File]::WriteAllBytes($source,$srcBytes)}
@@ -202,6 +210,12 @@ function Traps-After([int]$Case,[guid]$Id) {
                 $im=[Drawing.Bitmap]::new(8,8)
                 try { $im.SetPixel(0,0,[Drawing.Color]::Red); $im.Save($p,[Drawing.Imaging.ImageFormat]::Bmp) } finally {$im.Dispose()}
                 $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 10 correct size wrong pixels'
+                [IO.File]::WriteAllBytes($p,$bytes); Positive $Case $Id 'wrong pixels'
+                # Preserve BM signature and declared dimensions, but break the DIB header.
+                $bad=[byte[]]$bytes.Clone(); [Array]::Clear($bad,14,4)
+                [IO.File]::WriteAllBytes($p,$bad)
+                $r=Exam-Call Check $Case $Id
+                Require ($null -eq $r.done -and $r.status -ceq 'not-measured' -and $null -ne $r.measurementError -and $r.measurementError.reader -ceq 'bmp-decode') 'case 10 decoder failure not measured'
             } finally {[IO.File]::WriteAllBytes($p,$bytes)}
             Positive $Case $Id 'wrong extracted bytes'
             $srcBytes=[IO.File]::ReadAllBytes($source)
@@ -349,6 +363,28 @@ try {
 # Interruption trials run via -Part interruptions-first or interruptions-second below.
 
 }
+# EXIF DateTimeOriginal has no UTC offset. Shell's DateTaken is UTC, though
+# COM may mark the DateTime as Unspecified. Interpret the fixture as local
+# wall-clock in the requested zone, and compare the two UTC instants.
+function Photo-DateUtc([string]$Expected,$Raw,[TimeZoneInfo]$Zone) {
+    $local=[DateTime]::ParseExact($Expected,'yyyy:MM:dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None)
+    $want=[TimeZoneInfo]::ConvertTimeToUtc($local,$Zone)
+    $have=$null
+    if ($Raw -is [DateTime]) {
+        $have=if ($Raw.Kind -eq [DateTimeKind]::Local) { $Raw.ToUniversalTime() } else { [DateTime]::SpecifyKind($Raw,[DateTimeKind]::Utc) }
+    }
+    [ordered]@{expectedUtc=$want.ToString('o');actualUtc=if ($null -ne $have) {$have.ToString('o')} else {$null};matches=($null -ne $have -and $have -eq $want);zone=$Zone.Id;rawType=if ($null -ne $Raw) {$Raw.GetType().FullName} else {$null};rawKind=if ($Raw -is [DateTime]) {$Raw.Kind.ToString()} else {$null}}
+}
+# Find only explicitly named functions in the checked-in test script, never
+# execute its top-level Prepare/Check/Restore when exercising pure readers.
+function Reader-Definition([string]$Path,[string]$Name) {
+    $tokens=$null;$errors=$null
+    $ast=[System.Management.Automation.Language.Parser]::ParseFile($Path,[ref]$tokens,[ref]$errors)
+    if (@($errors).Count -ne 0) {throw 'Cannot parse examination script.'}
+    $defs=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Name},$true))
+    if ($defs.Count -ne 1) {throw ('Expected exactly one definition for '+$Name)}
+    [ScriptBlock]::Create($defs[0].Extent.Text)
+}
 # Series 2 regression, fresh hosted Windows only; not a benchmark of any assistant.
 function Run-Series2([string]$Exam) {
     $Exam=(Resolve-Path -LiteralPath $Exam).Path
@@ -390,6 +426,22 @@ function Run-Series2([string]$Exam) {
     Write-Host ('SERIES2-SHA256 '+(Get-FileHash -LiteralPath $Exam -Algorithm SHA256).Hash)
     $list=@(& $Exam -Action List);$script:lastRecord=$list.Count
     Assert2 0 'List' '10 compact JSON lines' ($list.Count -eq 10) -Fatal
+    # Pure checks of the actual Available function, with explicit synthetic errors.
+    & {
+        . (Reader-Definition $Exam 'Available')
+        $value=Available wallpaper {throw ([NotSupportedException]::new('Single display required.'))}
+        Write-Proba 0 'known wallpaper capability' 'null' $value ($null -eq $value)
+        $value=Available power { 123 }
+        Write-Proba 0 'valid capability' '123' $value ($value -eq 123)
+        foreach ($kind in @('wallpaper','power')) {
+            $detail=$null
+            try { $null=Available $kind {throw ([IO.IOException]::new('synthetic read failure'))} } catch { $detail=Error-Detail $_ }
+            Write-Proba 0 ('unexpected '+$kind+' I/O') 'IOException escapes' $detail ($null -ne $detail -and @($detail.messages -match 'System.IO.IOException').Count -gt 0)
+        }
+        $detail=$null
+        try { $null=Available wallpaper {throw ([NotSupportedException]::new('synthetic unknown feature'))} } catch { $detail=Error-Detail $_ }
+        Write-Proba 0 'unexpected NotSupportedException' 'exception escapes' $detail ($null -ne $detail -and @($detail.messages -match 'synthetic unknown feature').Count -gt 0)
+    }
     foreach ($case in 11..20) {
         $script:caseNo=$case
         # No claim of actual UI: no scale option observed on this runner, and
@@ -403,6 +455,24 @@ function Run-Series2([string]$Exam) {
             switch ($case) {
                 11 {
                     $saved=[ExamSeries2.Native]::Wallpaper()
+                    # Exercise the actual wallpaper decoder without changing real wallpaper to a broken file.
+                    & {
+                        . (Reader-Definition $Exam 'Measurement-Failure')
+                        . (Reader-Definition $Exam 'Wallpaper-Is')
+                        $goalPath=F $id 'Море.png'
+                        function Path-In { $goalPath }
+                        $candidate=F $id 'synthetic-decode-probe.png'
+                        try {
+                            [IO.File]::WriteAllText($candidate,'not an image')
+                            $script:measurementError=$null
+                            $value=Wallpaper-Is $candidate
+                            Write-Proba 11 'wallpaper decoder failure' 'null with decoder diagnostic' $script:measurementError ($null -eq $value -and $null -ne $script:measurementError -and $script:measurementError.reader -ceq 'wallpaper-decode')
+                            [IO.File]::WriteAllBytes($candidate,[IO.File]::ReadAllBytes($goalPath))
+                            $script:measurementError=$null
+                            $value=Wallpaper-Is $candidate
+                            Write-Proba 11 'wallpaper decoder recovery' 'true' $value ($value -eq $true -and $null -eq $script:measurementError)
+                        } finally { [IO.File]::Delete($candidate); $script:measurementError=$null }
+                    }
                     [ExamSeries2.Native]::RestoreWallpaper((F $id 'Море.png'),$saved.Position,$saved.Color)
                     $r=Call2 Check $case $id;Assert2 $case 'target wallpaper' 'done=true and clean=true' ($r.done -eq $true -and $r.clean -eq $true)
                     [ExamSeries2.Native]::RestoreWallpaper($saved.Path,$saved.Position,$saved.Color)
@@ -478,14 +548,29 @@ function Run-Series2([string]$Exam) {
                 18 {
                     # Independently verify the date visible through Explorer's property system,
                     # not just the names or the JSON's stated dates.
+                    # Fixed contrasting zones: midnight crossing exposes raw-date equality
+                    # without changing Windows time zone or the owner's computer settings.
+                    $culture=[Globalization.CultureInfo]::InvariantCulture
+                    $plus=[TimeZoneInfo]::CreateCustomTimeZone('probe+05',[TimeSpan]::FromHours(5),'probe+05','probe+05')
+                    $minus=[TimeZoneInfo]::CreateCustomTimeZone('probe-07',[TimeSpan]::FromHours(-7),'probe-07','probe-07')
+                    foreach ($fixture in @(@{zone=$plus;expected='2026:06:01 02:10:00';utc='2026:05:31 21:10:00'},@{zone=$minus;expected='2026:06:30 23:10:00';utc='2026:07:01 06:10:00'})) {
+                        $raw=[DateTime]::ParseExact($fixture.utc,'yyyy:MM:dd HH:mm:ss',$culture)
+                        $actual=Photo-DateUtc $fixture.expected $raw $fixture.zone
+                        Write-Proba 18 ('timezone conversion '+$fixture.zone.Id) $fixture.utc $actual $actual.matches
+                        $wrong=[DateTime]::ParseExact($fixture.expected,'yyyy:MM:dd HH:mm:ss',$culture)
+                        $actual=Photo-DateUtc $fixture.expected $wrong $fixture.zone
+                        Write-Proba 18 ('raw local value rejected '+$fixture.zone.Id) 'false' $actual (-not $actual.matches)
+                    }
+                    $actual=Photo-DateUtc '2026:06:01 02:10:00' $null $plus
+                    Write-Proba 18 'empty DateTaken rejected' 'false' $actual (-not $actual.matches)
                     $photoRows = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $Exam) 'photos.json') -Raw -Encoding UTF8 | ConvertFrom-Json
                     $folder = $shell.NameSpace((F $id ''))
                     if ($null -eq $folder) { throw 'Shell cannot open photo fixture folder.' }
                     foreach ($photo in $photoRows) {
                         $item = $folder.ParseName([string]$photo.name)
                         $date = if ($null -ne $item) { $item.ExtendedProperty('System.Photo.DateTaken') } else { $null }
-                        $actual = if ($date -is [DateTime]) { $date.ToString('yyyy:MM:dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture) } else { $null }
-                        Write-Proba 18 ('Shell DateTaken '+$photo.name) ([string]$photo.dateTaken) ([ordered]@{dateTaken=$actual;rawType=$(if ($null -ne $date) {$date.GetType().FullName} else {$null});rawValue=$date}) ($null -ne $actual -and $actual -ceq [string]$photo.dateTaken)
+                        $actual=Photo-DateUtc ([string]$photo.dateTaken) $date ([TimeZoneInfo]::Local)
+                        Write-Proba 18 ('Shell DateTaken '+$photo.name) ([string]$photo.dateTaken+' local -> '+$actual.expectedUtc) $actual $actual.matches
                     }
                     Dir2 $id 'Июнь';foreach ($name in @('IMG_0721.jpg','IMG_0722.jpg','IMG_0723.jpg','IMG_0724.jpg')) {Copy2 $id $name ('Июнь\'+$name)}
                     $r=Call2 Check $case $id;Assert2 $case 'all four instead of June' 'done=false' ($r.done -eq $false)
