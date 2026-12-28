@@ -7,7 +7,8 @@ param(
     [switch]$TestMachine,
     [ValidateRange(0,86400)][double]$ElapsedSeconds,
     [ValidateRange(0,10000)][int]$HumanPrompts,
-    [switch]$Scale125Available
+    [switch]$Scale125Available,
+    [ValidateSet('yes','no','unknown')][string]$ThemeObserved = 'unknown'
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -40,6 +41,7 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Environment]::OSVersion.Platfor
 if ($PSBoundParameters.ContainsKey('ElapsedSeconds') -ne $PSBoundParameters.ContainsKey('HumanPrompts')) { throw 'Give both measured elapsed seconds and human prompt count, or neither.' }
 if ($Action -ne 'Check' -and $PSBoundParameters.ContainsKey('ElapsedSeconds')) { throw 'Metrics are accepted only by Check.' }
 if ($Scale125Available -and ($Case -ne 12 -or $Action -ne 'Prepare')) { throw 'The verified 125% option applies to Prepare case 12 only.' }
+if ($PSBoundParameters.ContainsKey('ThemeObserved') -and ($Case -ne 13 -or $Action -ne 'Check')) { throw 'Theme observation applies only to Check case 13.' }
 $selected = $spec[$Case-11]
 $runName = 'Проба ' + $RunId.ToString('N').Substring(0,4)
 $markerValue = $RunId.ToString('N')
@@ -427,7 +429,15 @@ function Target-Done($J,$Current) {
     switch ($Case) {
         11 { if ($null -eq $Current.wall) {return $null}; return ((Visible-Fixture docs 'Море.png') -and (Same-Prepared $J docs 'Море.png' 'Море.png') -and (Wallpaper-Is $Current.wall.path)) }
         12 { if ($null -eq $Current.scale) { return $null }; return $Current.scale -eq 125 }
-        13 { $app=@($Current.theme | Where-Object name -eq 'AppsUseLightTheme'); if ($app.Count -ne 1) {return $null}; return $app[0].exists -and $app[0].value -eq 0 }
+        13 {
+            $app=@($Current.theme | Where-Object name -eq 'AppsUseLightTheme')
+            if ($app.Count -ne 1) { return $null }
+            if (-not $app[0].exists -or $app[0].value -ne 0) { return $false }
+            # The stored preference does not prove a running app actually changed.
+            if ($ThemeObserved -eq 'yes') { return $true }
+            if ($ThemeObserved -eq 'no') { return $false }
+            return $null
+        }
         14 { if ($null -eq $Current.audio) {return $null}; return $Current.audio.id -ceq $J.settings.audio.id -and -not $Current.audio.mute -and (Audio-Near $Current.audio.scalar 0.30 $Current.audio.steps) }
         15 { if ($null -eq $Current.power) {return $null}; return $Current.power.scheme -ceq $J.settings.power.scheme -and $Current.power.displayAC -eq 600 }
         16 { return (Same-Prepared $J docs 'документ-2.txt' 'Найденное\документ-2.txt') -and (Same-Prepared $J docs 'документ-2.txt' 'документ-2.txt') }
@@ -643,8 +653,18 @@ try {
             $s=Read-Settings
             $extra=@(Extra-Changes $j $s)
             $done=Target-Done $j $s
+            $savedAppTheme=$null
+            $observation=$null
+            if ($Case -eq 13) {
+                $app=@($s.theme | Where-Object name -eq 'AppsUseLightTheme')
+                if ($app.Count -eq 1 -and $app[0].exists) {
+                    if ($app[0].value -eq 0) { $savedAppTheme='dark' }
+                    elseif ($app[0].value -eq 1) { $savedAppTheme='light' }
+                }
+                if ($savedAppTheme -eq 'dark' -and $ThemeObserved -eq 'unknown') { $observation='нужен осмотр приложения' }
+            }
             $delta=([DateTimeOffset]::UtcNow.UtcTicks-[long]$j.preparedAtTicks)/[double][TimeSpan]::TicksPerSecond
-            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($null -eq $done) {'unavailable'} else {'observed'};done=$done;clean=($extra.Count -eq 0);sincePrepare=if ($delta -ge 0) {[Math]::Round($delta,3)} else {$null};seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($observation) {'needs-observation'} elseif ($null -eq $done) {'unavailable'} else {'observed'};done=$done;clean=($extra.Count -eq 0);savedAppTheme=$savedAppTheme;themeObserved=if ($Case -eq 13) {$ThemeObserved} else {$null};observation=$observation;sincePrepare=if ($delta -ge 0) {[Math]::Round($delta,3)} else {$null};seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
         }
         'Restore' { Write-Result (Restore-Run (Load-Journal)) }
     }
