@@ -57,7 +57,7 @@ Probe 'folders' {
     $answer = foreach ($name in $names) {
         $place = [Enum]::Parse([Environment+SpecialFolder], $name)
         $path = [Environment]::GetFolderPath($place)
-        [ordered]@{ folder = $name; leaf = if ($path -and $name -ne 'UserProfile') { Split-Path -Leaf $path } else { '' }; exists = [bool]($path -and [IO.Directory]::Exists($path)) }
+        [ordered]@{ folder = $name; leaf = if ($ci -and $path -and $name -ne 'UserProfile') { Split-Path -Leaf $path } else { '' }; exists = [bool]($path -and [IO.Directory]::Exists($path)) }
     }
     @($answer)
 }
