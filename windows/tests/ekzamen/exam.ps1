@@ -186,7 +186,7 @@ function Save-Journal($J,[bool]$Create) {
         $stream.Flush($true)
     } finally { $stream.Dispose() }
     if ($Create) { [IO.File]::Move($tmp,$journalPath) }
-    else { [IO.File]::Replace($tmp,$journalPath,$null) }
+    else { [IO.File]::Replace($tmp,$journalPath,[NullString]::Value) }
 }
 function Load-Journal {
     $null = Assert-PlainPath $journalPath
