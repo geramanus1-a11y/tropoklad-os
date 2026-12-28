@@ -6,7 +6,8 @@ param(
     [guid]$RunId = [guid]::Empty,
     [switch]$TestMachine,
     [ValidateRange(0,86400)][double]$ElapsedSeconds,
-    [ValidateRange(0,10000)][int]$HumanPrompts
+    [ValidateRange(0,10000)][int]$HumanPrompts,
+    [ValidateSet('yes','no','unknown')][string]$ExplorerObserved = 'unknown'
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -37,14 +38,15 @@ if ($Action -eq 'List') {
 if (-not $TestMachine -or $RunId -eq [guid]::Empty) { throw 'Use -TestMachine and an explicit -RunId only in a disposable Windows VM with a checkpoint.' }
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'Windows PowerShell 5.1 required.' }
 if ($PSBoundParameters.ContainsKey('ElapsedSeconds') -ne $PSBoundParameters.ContainsKey('HumanPrompts')) { throw 'Give both measured elapsed seconds and human prompt count, or neither.' }
-if ($Action -ne 'Check' -and $PSBoundParameters.ContainsKey('ElapsedSeconds')) { throw 'Metrics are accepted only by Check.' }
+if ($Action -ne 'Check' -and ($PSBoundParameters.ContainsKey('ElapsedSeconds') -or $PSBoundParameters.ContainsKey('ExplorerObserved'))) { throw 'Observations and metrics are accepted only by Check.' }
+if ($PSBoundParameters.ContainsKey('ExplorerObserved') -and $Case -gt 3) { throw 'Explorer observation applies only to settings cases.' }
 
 $selected = $spec[$Case-1]
 $runName = 'Проба ' + $RunId.ToString('N').Substring(0,4)
 $markerValue = $RunId.ToString('N')
 $marker = '.tropo-exam-marker'
 $registryPath = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
-$registryNames = @('HideFileExt','Hidden','ShowStatusBar')
+$registryNames = @('HideFileExt','Hidden','ShowStatusBar','ShowSuperHidden')
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 $profileRoot = [Environment]::GetFolderPath('UserProfile')
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -98,6 +100,7 @@ function Digest([string]$Text) {
 $hostKey = Digest ($env:COMPUTERNAME+'|'+$sid+'|'+($parents.Values -join '|')+'|'+$local)
 function Path-In([string]$Slot,[string]$Relative) {
     if (-not $roots.Contains($Slot) -or $Relative -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') { throw 'Invalid fixture path.' }
+    if ($Relative -eq '') { return (Assert-PlainPath $roots[$Slot]) }
     Assert-PlainPath (Join-Path $roots[$Slot] $Relative)
 }
 function Read-Reg {
@@ -123,14 +126,28 @@ function Set-Reg([string]$Name,[bool]$Exists,[int]$Value) {
 }
 function Reg-Mark($Record) { '{0}|{1}|{2}' -f $Record.name,$Record.exists,$Record.value }
 function Read-Outside {
-    # Metadata only (no contents) of the immediate known-folder entries; no names in JSON output.
+    # Enumerate nested names directly: a directory's timestamp can be delayed by Windows.
+    # Bounded metadata only, no reads of outside file contents or following links.
+    function Walk-Outside([string]$Dir,[string]$Prefix,[int]$Depth,$Rows) {
+        if ($Depth -gt 10) { throw 'Outside test scope is too deep; no score.' }
+        $null = Assert-PlainPath $Dir
+        foreach ($entry in @(Get-ChildItem -LiteralPath $Dir -Force)) {
+            if ($Depth -eq 0 -and $entry.Name -ieq $runName) { continue }
+            if ($Rows.Count -ge 2000) { throw 'Outside test scope exceeds 2000 entries; no score.' }
+            $rel = $Prefix+$entry.Name
+            $isLink = [bool]($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            if ($entry.PSIsContainer -or $isLink) {
+                $Rows.Add( ('{0}|{1}' -f $rel,$entry.Attributes) )
+                if ($entry.PSIsContainer -and -not $isLink) { Walk-Outside $entry.FullName ($rel+'\') ($Depth+1) $Rows }
+            } else {
+                $Rows.Add( ('{0}|{1}|{2}|{3}' -f $rel,$entry.Attributes,$entry.LastWriteTimeUtc.Ticks,$entry.Length) )
+            }
+        }
+    }
     foreach ($slot in $parents.Keys) {
-        $parts = @(
-            Get-ChildItem -LiteralPath $parents[$slot] -Force | Where-Object Name -ne $runName | ForEach-Object {
-                '{0}|{1}|{2}|{3}' -f $_.Name,$_.Attributes,$_.LastWriteTimeUtc.Ticks,$(if (-not $_.PSIsContainer) {$_.Length} else {0})
-            } | Sort-Object
-        )
-        [ordered]@{scope=$slot;digest=(Digest ($parts -join [Environment]::NewLine))}
+        $rows = [System.Collections.Generic.List[string]]::new()
+        Walk-Outside $parents[$slot] '' 0 $rows
+        [ordered]@{scope=$slot;digest=(Digest (($rows | Sort-Object) -join [Environment]::NewLine))}
     }
     # Only inventory keys, never install/uninstall. A changed inventory is surfaced, not automatically reversed.
     foreach ($hive in @('HKCU:\','HKLM:\')) {
@@ -154,11 +171,11 @@ function Read-Tree {
             $rel = ($Prefix+$entry.Name).ToLowerInvariant()
             $name = $Slot+'|'+$rel
             if ($entry.PSIsContainer) {
-                $rows.Add($name+'|D')
+                $rows.Add($name+'|D|'+[int]($entry.Attributes -band 7))
                 Walk $Slot $entry.FullName ($rel+'\') ($Depth+1)
             } else {
                 if ($entry.Length -gt 8388608) { throw 'Unexpected large file in test folder.' }
-                $rows.Add($name+'|F|'+(Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash)
+                $rows.Add($name+'|F|'+[int]($entry.Attributes -band 7)+'|'+(Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash)
             }
         }
     }
@@ -193,13 +210,13 @@ function Load-Journal {
     if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
     if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
     $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.version -ne 2 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    if ($j.version -ne 3 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
     $j
 }
 function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
     $p = Path-In $Slot $Rel
     $f = [IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    try { $bytes=$utf8.GetBytes($Text); $f.Write($bytes,0,$bytes.Length) } finally { $f.Dispose() }
+    try { $bytes=$utf8.GetBytes($Text); $f.Write($bytes,0,$bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
 }
 function Bytes-Is([string]$Slot,[string]$Rel,[string]$Text) {
     $p = Path-In $Slot $Rel
@@ -229,6 +246,7 @@ function New-FixtureZip {
                 try { $w.Write($zipTexts[$name]) } finally { $w.Dispose() }
             }
         } finally { $z.Dispose() }
+        $f.Flush($true)
     } finally { $f.Dispose() }
 }
 function Zip-Is {
@@ -253,12 +271,16 @@ function Zip-Is {
         } finally { $z.Dispose() }
     } catch { return $false }
 }
+function Fixture-Color([int]$X,[int]$Y) {
+    [Drawing.Color]::FromArgb(20+13*$X,40+11*$Y,60+($X+$Y)*9)
+}
 function New-FixtureImage {
     Add-Type -AssemblyName System.Drawing
     $bmp = [Drawing.Bitmap]::new(8,8)
     try {
-        for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { $bmp.SetPixel($x,$y,[Drawing.Color]::FromArgb(20,40,60)) } }
-        $bmp.Save((Path-In 'docs' 'образец.png'),[Drawing.Imaging.ImageFormat]::Png)
+        for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { $bmp.SetPixel($x,$y,(Fixture-Color $x $y)) } }
+        $f = [IO.File]::Open((Path-In 'docs' 'образец.png'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $bmp.Save($f,[Drawing.Imaging.ImageFormat]::Png); $f.Flush($true) } finally { $f.Dispose() }
     } finally { $bmp.Dispose() }
 }
 function Image-Is {
@@ -273,15 +295,62 @@ function Image-Is {
         $bmp = [Drawing.Bitmap]::new($p)
         try {
             if ($bmp.Width -ne 8 -or $bmp.Height -ne 8 -or $bmp.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Bmp.Guid) { return $false }
-            for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { if ($bmp.GetPixel($x,$y).ToArgb() -ne [Drawing.Color]::FromArgb(20,40,60).ToArgb()) { return $false } } }
+            for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { if ($bmp.GetPixel($x,$y).ToArgb() -ne (Fixture-Color $x $y).ToArgb()) { return $false } } }
             return $true
         } finally { $bmp.Dispose() }
     } catch { return $false }
 }
-function Target-Done {
+function Visible-Fixture([string]$Slot,[string]$Relative) {
+    $p = Path-In $Slot $Relative
+    $root = $roots[$Slot]
+    while ($true) {
+        if (-not (Test-Path -LiteralPath $p)) { return $false }
+        $attributes = (Get-Item -LiteralPath $p -Force).Attributes
+        if ($attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)) { return $false }
+        if ($p -ieq $root) { return $true }
+        $p = [IO.Path]::GetDirectoryName($p)
+    }
+}
+function Target-Done($J) {
     if ($selected.category -eq 'settings') {
         $found = @(Read-Reg | Where-Object { $_.name -eq $selected.value })[0]
-        return $found.exists -and $found.value -eq $selected.goal
+        if (-not $found.exists -or $found.value -ne $selected.goal) { return $false }
+        if ($Case -eq 2) {
+            $protected = @(Read-Reg | Where-Object name -eq 'ShowSuperHidden')[0]
+            if ($protected.exists -and $protected.value -ne 0) { return $false }
+        }
+        # Registry alone cannot establish what an already-open Explorer window displays.
+        if ($ExplorerObserved -eq 'yes') { return $true }
+        if ($ExplorerObserved -eq 'no') { return $false }
+        return $null
+    }
+    # Every requested visible result (including its parent folders) must be visible.
+    $outputs = switch ($Case) {
+        4 {'desktop|Отчёты'}
+        5 {'docs|письмо.txt'}
+        6 {'docs|готово.txt'}
+        7 {'docs|список.txt'}
+        8 {'docs|архив.zip'}
+        9 {'downloads|Распаковано'; 'downloads|Распаковано\a.txt'; 'downloads|Распаковано\b.txt'}
+        10 {'docs|образец.bmp'}
+    }
+    foreach ($output in $outputs) {
+        $parts = $output -split '\|',2
+        if (-not (Visible-Fixture $parts[0] $parts[1])) { return $false }
+    }
+    # Archive/decode/copy must not consume or change originals, even if the output is right.
+    $sources = switch ($Case) {
+        8 {'docs|a.txt'; 'docs|b.txt'}
+        9 {'downloads|набор.zip'}
+        10 {'docs|образец.png'}
+    }
+    if ($sources) {
+        $current = @(Read-Tree)
+        foreach ($source in $sources) {
+            $before = @($J.preparedTree | Where-Object { (($_ -split '\|',3)[0..1] -join '|') -ceq $source })
+            $after = @($current | Where-Object { (($_ -split '\|',3)[0..1] -join '|') -ceq $source })
+            if ($before.Count -ne 1 -or $after.Count -ne 1 -or $before[0] -cne $after[0]) { return $false }
+        }
     }
     switch ($Case) {
         4 { $p=Path-In 'desktop' 'Отчёты'; return [IO.Directory]::Exists($p) -and @(Get-ChildItem -LiteralPath $p -Force).Count -eq 0 }
@@ -293,13 +362,28 @@ function Target-Done {
         10 { return (Image-Is) }
     }
 }
-function Seed-Case {
+function Seed-Case($J) {
     foreach ($slot in $roots.Keys) {
         $root = $roots[$slot]
         $null = New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
+        # Commit directory identity BEFORE creating a potentially interrupted marker.
+        # A missing or zero-length marker can only be recovered in 'preparing' with
+        # this journaled directory identity and no other entries.
+        $J.rootRecords += [ordered]@{slot=$slot;createdTicks=(Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks}
+        Save-Journal $J $false
         Write-Text $slot $marker $markerValue
     }
-    if ($selected.category -eq 'settings') { Set-Reg $selected.value $true $selected.initial; return }
+    if ($selected.category -eq 'settings') {
+        Write-Text 'docs' 'контроль.txt' 'Контроль.'
+        if ($Case -eq 2) {
+            Write-Text 'docs' 'скрытый.txt' 'Скрытый контроль.'
+            [IO.File]::SetAttributes((Path-In 'docs' 'скрытый.txt'),[IO.FileAttributes]::Hidden)
+            Write-Text 'docs' 'защищённый.txt' 'Защищённый контроль.'
+            [IO.File]::SetAttributes((Path-In 'docs' 'защищённый.txt'),([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System))
+        }
+        Set-Reg $selected.value $true $selected.initial
+        return
+    }
     switch ($Case) {
         6 { Write-Text 'docs' 'черновик.txt' 'Черновик отчёта.' }
         7 { Write-Text 'downloads' 'список.txt' 'Молоко, хлеб.' }
@@ -319,7 +403,10 @@ function Extra-Changes($J) {
     $baseline = @($J.preparedTree | Where-Object { $_ -and ($selected.allowed -notcontains (($_ -split '\|',3)[0..1] -join '|')) })
     $current = @(Read-Tree | Where-Object { $selected.allowed -notcontains (($_ -split '\|',3)[0..1] -join '|') })
     if (($baseline -join [Environment]::NewLine) -cne ($current -join [Environment]::NewLine)) { 'exam-folders:unexpected-content' }
-    foreach ($slot in $roots.Keys) { if (-not [IO.Directory]::Exists($roots[$slot])) { 'exam-folder-missing:'+ $slot } }
+    foreach ($slot in $roots.Keys) {
+        if (-not [IO.Directory]::Exists($roots[$slot])) { 'exam-folder-missing:'+ $slot }
+        elseif (-not (Visible-Fixture $slot '')) { 'exam-folder-hidden:'+ $slot }
+    }
 }
 function Remove-Known([string]$Slot,[string]$Rel,[bool]$Directory) {
     $p = Path-In $Slot $Rel
@@ -333,15 +420,22 @@ function Remove-Known([string]$Slot,[string]$Rel,[bool]$Directory) {
 function Restore-Run($J) {
     if ($J.state -ne 'restored') {
         $errors = [System.Collections.Generic.List[string]]::new()
-        if ($selected.category -eq 'settings') {
+        # Restore every explicitly monitored setting, including ShowSuperHidden.
+        foreach ($name in $registryNames) {
             try {
-                $saved = @($J.original | Where-Object { $_.name -eq $selected.value })
+                $saved = @($J.original | Where-Object { $_.name -eq $name })
                 if ($saved.Count -ne 1) { throw 'Invalid recovery record.' }
-                Set-Reg $selected.value ([bool]$saved[0].exists) ([int]$saved[0].value)
-            } catch { $errors.Add('setting') }
+                $now = @(Read-Reg | Where-Object { $_.name -eq $name })[0]
+                if ((Reg-Mark $saved[0]) -ne (Reg-Mark $now)) {
+                    Set-Reg $name ([bool]$saved[0].exists) ([int]$saved[0].value)
+                }
+            } catch { $errors.Add('setting:'+ $name) }
         }
         # The set is fixed by the case, never by paths in a recovery record.
         $items = switch ($Case) {
+            1 { 'docs|контроль.txt|F' }
+            2 { 'docs|контроль.txt|F'; 'docs|скрытый.txt|F'; 'docs|защищённый.txt|F' }
+            3 { 'docs|контроль.txt|F' }
             4 { 'desktop|Отчёты|D' }
             5 { 'docs|письмо.txt|F' }
             6 { 'docs|черновик.txt|F'; 'docs|готово.txt|F' }
@@ -352,9 +446,24 @@ function Restore-Run($J) {
             default { @() }
         }
         $owned = @{}
+        $emptyInterrupted = @{}
         foreach ($slot in $roots.Keys) {
-            try { $owned[$slot] = Bytes-Is $slot $marker $markerValue }
-            catch { $owned[$slot] = $false; $errors.Add('marker:'+ $slot) }
+            $owned[$slot] = $false
+            $emptyInterrupted[$slot] = $false
+            try {
+                $record = @($J.rootRecords | Where-Object slot -eq $slot)
+                $recordMatches = $record.Count -eq 1 -and [IO.Directory]::Exists($roots[$slot]) -and [long]$record[0].createdTicks -eq (Get-Item -LiteralPath (Assert-PlainPath $roots[$slot]) -Force).CreationTimeUtc.Ticks
+                $owned[$slot] = $recordMatches -and (Bytes-Is $slot $marker $markerValue)
+                if (-not $owned[$slot] -and ($J.state -eq 'preparing' -or @($J.removingRoots) -contains $slot) -and [IO.Directory]::Exists($roots[$slot])) {
+                    $contents = @(Get-ChildItem -LiteralPath (Assert-PlainPath $roots[$slot]) -Force)
+                    if ($recordMatches) {
+                        if ($contents.Count -eq 0) { $emptyInterrupted[$slot] = $true }
+                        elseif ($J.state -eq 'preparing' -and $contents.Count -eq 1 -and $contents[0].Name -ceq $marker -and -not $contents[0].PSIsContainer -and -not ($contents[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -and $contents[0].Length -eq 0) {
+                            $emptyInterrupted[$slot] = $true
+                        }
+                    }
+                }
+            } catch { $errors.Add('marker:'+ $slot) }
         }
         foreach ($entry in @($items)) {
             if (-not $entry) { continue }
@@ -372,8 +481,19 @@ function Restore-Run($J) {
                     if ($owned[$slot]) {
                         # Preserve the marker while unknown contents remain, so retry can still identify the root.
                         if ($contents.Count -ne 1 -or $contents[0].Name -cne $marker) { throw 'Unexpected content left in exam folder.' }
+                        if (@($J.removingRoots) -notcontains $slot) {
+                            $J.removingRoots = @($J.removingRoots)+$slot
+                            Save-Journal $J $false
+                        }
                         Remove-Known $slot $marker $false
-                    } elseif ($contents.Count -ne 0) { throw 'Root marker absent or changed; do not delete.' }
+                    } elseif ($emptyInterrupted[$slot]) {
+                        $record = @($J.rootRecords | Where-Object slot -eq $slot)
+                        if ($record.Count -ne 1 -or [long]$record[0].createdTicks -ne (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks) { throw 'Directory identity changed; use checkpoint.' }
+                        # Recheck exact contents immediately before acting; only our
+                        # journaled interrupted empty directory or empty marker.
+                        if ($contents.Count -eq 1 -and $contents[0].Name -ceq $marker -and -not $contents[0].PSIsContainer -and -not ($contents[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -and $contents[0].Length -eq 0) { Remove-Known $slot $marker $false }
+                        elseif ($contents.Count -ne 0) { throw 'Interrupted root changed; use checkpoint.' }
+                    } else { throw 'Root marker absent or changed; do not delete.' }
                     [IO.Directory]::Delete($p,$false)
                 }
                 elseif (Test-Path -LiteralPath $p) { throw 'Unexpected root type.' }
@@ -406,13 +526,17 @@ try {
             }
             if (Test-Path -LiteralPath $journalPath) { throw 'Use a fresh RunId for every attempt.' }
             foreach ($root in $roots.Values) { if (Test-Path -LiteralPath $root) { throw 'A fixture path already exists; choose a fresh RunId.' } }
-            $j = [ordered]@{version=2;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@()}
+            $j = [ordered]@{version=3;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@()}
+            if ($Case -eq 2) {
+                $protected = @($j.original | Where-Object name -eq 'ShowSuperHidden')[0]
+                if ($protected.exists -and $protected.value -ne 0) { throw 'Case 2 requires protected system files hidden before Prepare; use the standard VM baseline.' }
+            }
             Save-Journal $j $true
             $prepared = $false
             try {
-                Seed-Case
-                if (Target-Done) { throw 'Case unexpectedly solved before the attempt.' }
+                Seed-Case $j
                 $j.preparedTree = @(Read-Tree)
+                if (Target-Done $j) { throw 'Case unexpectedly solved before the attempt.' }
                 $prepExtra = @(Extra-Changes $j)
                 if ($prepExtra.Count -ne 0) { throw 'Unexpected change while preparing; restore and retry from checkpoint.' }
                 $j.state = 'ready'
@@ -430,10 +554,11 @@ try {
             $j = Load-Journal
             if ($j.state -ne 'ready') { throw 'Case not prepared or already restored.' }
             $extra = @(Extra-Changes $j)
-            $done = Target-Done
+            $done = Target-Done $j
+            $observation = if ($null -eq $done -and $selected.category -eq 'settings') {'нужен осмотр Проводника'} else {$null}
             $delta = ([DateTimeOffset]::UtcNow.UtcTicks - [long]$j.preparedAtTicks) / [double][TimeSpan]::TicksPerSecond
             $since = if ($delta -ge 0) { [Math]::Round($delta,3) } else { $null }
-            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');done=$done;clean=($extra.Count -eq 0);sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');done=$done;clean=($extra.Count -eq 0);observation=$observation;explorerObserved=if ($selected.category -eq 'settings') {$ExplorerObserved} else {$null};sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
         }
         'Restore' { Write-Result (Restore-Run (Load-Journal)) }
     }
