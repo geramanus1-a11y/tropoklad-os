@@ -244,7 +244,7 @@ sealed class Room : IRoom
 
     // ---------- глаза
 
-    public View Look(bool allowPicture, bool forcePicture)
+    public View Look(bool allowPicture, IntPtr pictureWindow)
     {
         if (_exe != "") Wait(450);   // программа отвечает на нажатие не сразу
         if (Main() is not { } main)
@@ -255,24 +255,32 @@ sealed class Room : IRoom
         Front();
         // Меню и выпавшие списки это отдельные окна поверх главного.
         List<Pane> panes = Mine(), seen = panes.TakeWhile(p => p.Handle != main.Handle).Take(3).Append(main).ToList();
-        var view = new View { Exe = _exe, Title = main.Title, Area = Rectangle.Intersect(seen.Select(p => p.Box).Aggregate(Rectangle.Union), Screen) };
+        var view = new View { Exe = _exe, Title = main.Title, Window = main.Handle, Area = Rectangle.Intersect(seen.Select(p => p.Box).Aggregate(Rectangle.Union), Screen) };
         bool[] whole = { true };
         view.Things = Run(() => seen.SelectMany(p => Read(p, view.Area, whole)).OrderBy(t => t.Password ? 0 : 1).Take(Most).ToList());   // пароль не должен потеряться за концом списка
         // Рядом с паролем снимок не делаем вовсе. Окно не дочитали: пароля могли и не заметить.
-        if (whole[0] && PictureWanted(view, allowPicture, forcePicture)) view.Picture = Picture(view.Area, seen);
+        if (whole[0] && PictureWanted(view, allowPicture, pictureWindow != IntPtr.Zero && main.Handle == pictureWindow)) view.Picture = Picture(view.Area, seen);
         return view;
     }
 
     // Слабому компьютеру не нужно рисовать картинку, если нужные кнопки уже видны в списке.
     internal static bool PictureWanted(View view, bool allowPicture, bool forcePicture) =>
         allowPicture && view.Exe != "" && CanDraw(view.Area.Width, view.Area.Height) && !view.Things.Any(t => t.Password)
-        && (forcePicture || view.Things.Count(t => t.Can && Permit.Pressable.Contains(t.Kind) && !string.IsNullOrWhiteSpace(t.Name)) < 3);
+        && (forcePicture || view.Things.Count(t => t.Can && Permit.Pressable.Contains(t.Kind) && !string.IsNullOrWhiteSpace(t.Name) && !InTitle(t)) < 3);
+
+    // Некоторые рисованные окна не объявляют TitleBar: узнаём и обычные названия системных кнопок.
+    static readonly HashSet<string> TitleButtons = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Minimize", "Maximize", "Restore", "Close", "System menu", "Minimize window", "Maximize window", "Close window",
+        "Свернуть", "Развернуть", "Восстановить", "Закрыть", "Системное меню", "Свернуть окно", "Развернуть окно", "Закрыть окно",
+    };
+    static bool InTitle(Thing thing) => thing.TitleBar || (thing.Kind is "Button" or "MenuItem" && TitleButtons.Contains(thing.Name.Trim()));
 
     // Один несжатый кадр не больше 4K. Огромные окна видим по списку или просим человека уменьшить окно.
     internal static bool CanDraw(int width, int height) =>
         width > 0 && height > 0 && (long)width * height <= 3840L * 2160 && width <= 7680 && height <= 7680;
 
-    static readonly string[] Kinds = Permit.Pressable.Concat(new[] { "Text", "StatusBar", "Header" }).ToArray();
+    static readonly string[] Kinds = Permit.Pressable.Concat(new[] { "Text", "StatusBar", "Header", "TitleBar" }).ToArray();
 
     static readonly Lazy<Condition> Worth = new(() => new AndCondition(
         new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
@@ -291,13 +299,27 @@ sealed class Room : IRoom
             // Поле пароля ищем отдельно: в длинном списке оно могло бы не поместиться.
             if (window.FindFirst(TreeScope.Descendants, Hidden) is { } password) found.Add(new Live(password, pane.Exe));
             using (cache.Activate())
-                foreach (AutomationElement element in window.FindAll(TreeScope.Descendants, Worth.Value))
+            {
+                AutomationElementCollection elements = window.FindAll(TreeScope.Descendants, Worth.Value);
+                // Берём заголовок из того же кэша, второго обхода UI Automation нет.
+                Rectangle titleBox = Rectangle.Empty;
+                foreach (AutomationElement element in elements)
+                    if (element.Cached.ControlType == ControlType.TitleBar && element.Cached.BoundingRectangle is System.Windows.Rect r
+                        && !r.IsEmpty && !double.IsInfinity(r.Width) && !double.IsInfinity(r.Height))
+                    {
+                        titleBox = new((int)r.X, (int)r.Y, (int)r.Width, (int)r.Height);
+                        break;
+                    }
+                foreach (AutomationElement element in elements)
                 {
+                    if (element.Cached.ControlType == ControlType.TitleBar) continue;
                     // Список полон, но поле с паролем на виду ищем до конца.
                     if (found.Count >= Most && !Permit.Private((element.Cached.ControlType?.ProgrammaticName ?? "").Replace("ControlType.", ""), element.Cached.Name ?? "")) continue;
                     var thing = new Live(element, pane.Exe, cached: true);
+                    thing.TitleBar = !titleBox.IsEmpty && titleBox.Contains(thing.Box);
                     if (thing.Box.Width > 1 && thing.Box.Height > 1 && thing.Box.IntersectsWith(area)) found.Add(thing);
                 }
+            }
         }
         catch (Exception e) when (Gone(e)) { whole[0] = false; }   // окно закрылось, пока читали: увидим в следующий раз
         return found;

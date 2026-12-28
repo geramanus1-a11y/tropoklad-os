@@ -12,6 +12,7 @@ sealed class FakeRoom : IRoom
     public const string Note = @"C:\Windows\notepad.exe", Chrome = @"C:\Program Files\Google\chrome.exe";
 
     public string Exe = "";
+    public IntPtr Window = new(1);
     public List<Thing> Things = new();
     public readonly List<string> Did = new();
     public readonly Queue<bool> Answers = new();
@@ -22,15 +23,17 @@ sealed class FakeRoom : IRoom
     public long Copied() => Copies;
     /// <summary>Что меняется на экране после нажатия.</summary>
     public Action<string>? After;
+    public Action<View>? AfterLook;
     public string Touch = "-";
 
     public static Thing T(string kind, string name, string text = "", string exe = Note, bool password = false, int y = 100) => new(exe, kind, "", name, new Rectangle(100, y, 80, 30), password) { Text = text };
 
     public Rectangle Screen => new(0, 0, 1920, 1080);
-    public View Look(bool allowPicture, bool forcePicture)
+    public View Look(bool allowPicture, IntPtr pictureWindow)
     {
-        var view = new View { Exe = Exe, Title = "Окно", Things = Things.ToList(), Area = new Rectangle(0, 0, 1000, 1000), Open = new[] { "notepad", "chrome" } };
-        if (Room.PictureWanted(view, allowPicture, forcePicture)) view.Picture = new byte[] { 1, 2, 3 };
+        var view = new View { Exe = Exe, Title = "Окно", Window = Exe == "" ? IntPtr.Zero : Window, Things = Things.ToList(), Area = new Rectangle(0, 0, 1000, 1000), Open = new[] { "notepad", "chrome" } };
+        if (Tropo.Terminal.Malysh.Room.PictureWanted(view, allowPicture, pictureWindow != IntPtr.Zero && pictureWindow == view.Window)) view.Picture = new byte[] { 1, 2, 3 };
+        AfterLook?.Invoke(view);
         return view;
     }
     /// <summary>Программы компьютера понарошку. Пусто: открывается всё.</summary>
@@ -663,12 +666,56 @@ static class MalyshTests
             No("image_url", w.Talk[0]);
             Has("снимка нет", w.Talk[1]);
             Has("image_url", w.Talk[2]);
-            Same(false, Room.CanDraw(7680, 4320));
-            Same(true, Room.CanDraw(3840, 2160));
-            Same(false, Room.CanDraw(int.MaxValue, int.MaxValue));
+            Same(false, Tropo.Terminal.Malysh.Room.CanDraw(7680, 4320));
+            Same(true, Tropo.Terminal.Malysh.Room.CanDraw(3840, 2160));
+            Same(false, Tropo.Terminal.Malysh.Room.CanDraw(int.MaxValue, int.MaxValue));
             var password = new View { Exe = FakeRoom.Note, Area = new Rectangle(0, 0, 1000, 1000),
                 Things = new() { FakeRoom.T("Edit", "Пароль", password: true) } };
-            Same(false, Room.PictureWanted(password, true, true));
+            Same(false, Tropo.Terminal.Malysh.Room.PictureWanted(password, true, true));
+        });
+
+        check("агент: кнопки заголовка не заменяют снимок", () =>
+        {
+            var view = new View { Exe = FakeRoom.Note, Area = new Rectangle(0, 0, 1000, 1000), Things = new() {
+                FakeRoom.T("Button", "Свернуть"), FakeRoom.T("Button", "Развернуть"), FakeRoom.T("Button", "Закрыть"),
+                new Thing(FakeRoom.Note, "Button", "", "Ещё", new Rectangle(1, 1, 20, 20)) { TitleBar = true } } };
+            Same(true, Tropo.Terminal.Malysh.Room.PictureWanted(view, true, false));
+            view.Things.AddRange(new[] { FakeRoom.T("Button", "Один"), FakeRoom.T("Button", "Два"), FakeRoom.T("Button", "Три") });
+            Same(false, Tropo.Terminal.Malysh.Room.PictureWanted(view, true, false));
+        });
+
+        check("агент: picture остаётся на два нажатия, но не переносится в другое окно той же программы", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note, Things = new() {
+                FakeRoom.T("Button", "Один"), FakeRoom.T("Button", "Два"), FakeRoom.T("Button", "Три") } };
+            room.Over = room.Things[0];
+            int clicks = 0;
+            room.After = what => { if (what.StartsWith("нажал:") && ++clicks == 2) room.Window = new IntPtr(2); };
+            var w = Work(room, "посмотри", Say(Do("picture")), Say(Do("click_at", ("x", 400), ("y", 400), ("what", "Один"))),
+                Say(Do("click_at", ("x", 500), ("y", 500), ("what", "Два"))), Say(Do("human", ("why", "готово"))));
+            Same(2, clicks);
+            No("image_url", w.Talk[0]);
+            Has("image_url", w.Talk[1]);
+            Has("image_url", w.Talk[2]);
+            No("image_url", w.Talk[3]);
+        });
+
+        check("агент: пароль выключает снимки до нового запроса даже в том же окне", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note, Things = new() {
+                FakeRoom.T("Button", "Один"), FakeRoom.T("Button", "Два"), FakeRoom.T("Button", "Три") } };
+            room.After = what =>
+            {
+                if (what.StartsWith("нажал:")) room.Things.Add(FakeRoom.T("Edit", "Пароль", password: true));
+            };
+            // Человек убрал поле пароля; старое разрешение на снимки всё равно не действует.
+            room.AfterLook = view => { if (view.Things.Any(t => t.Password)) room.Things.RemoveAll(t => t.Password); };
+            var w = Work(room, "посмотри", Say(Do("picture")), Say(Do("click", ("number", 1))),
+                Say(Do("picture")), Say(Do("picture")), Say(Do("human", ("why", "готово"))));
+            Has("image_url", w.Talk[1]);
+            No("image_url", w.Talk[2]);
+            No("image_url", w.Talk[3]);
+            Has("image_url", w.Talk[4]);
         });
 
         check("агент: модель без картинок работает по списку", () =>

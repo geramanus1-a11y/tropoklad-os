@@ -16,6 +16,7 @@ public class Thing : Spot
     public bool On, Off, Can = true, Focus;
     /// <summary>Поле на несколько строк: Enter в нём переносит строку.</summary>
     public bool Lines;
+    public bool TitleBar;  // принадлежит заголовку окна, а не содержимому
 }
 
 /// <summary>Один взгляд на окно, в котором идёт работа.</summary>
@@ -27,6 +28,7 @@ public sealed class View
     /// <summary>Снимок этого окна и место, которое он занимает на экране. Чужие окна на нём закрашены.</summary>
     public byte[] Picture = new byte[0];
     public Rectangle Area;
+    public IntPtr Window;  // снимок по запросу привязан к конкретному окну
     /// <summary>Какие программы открыты. Только имена: заголовки окон бывают личными.</summary>
     public string[] Open = new string[0];
 }
@@ -35,7 +37,7 @@ public sealed class View
 public interface IRoom : IDisposable
 {
     Rectangle Screen { get; }
-    View Look(bool allowPicture, bool forcePicture);
+    View Look(bool allowPicture, IntPtr pictureWindow);
     Result Start(string app);
     Result Site(string url);
     Result Take(string program);
@@ -64,7 +66,7 @@ public sealed class Work
     static readonly TimeSpan Longest = TimeSpan.FromMinutes(8);
 
     const string Role = @"Ты Тропо, помощник на компьютере человека с Windows. Ты работаешь его настоящей мышью и клавиатурой. Просьба человека: «{0}»
-На каждом шаге ты видишь одно окно: список того, что в нём есть (номер, что это, надпись). Снимок бывает, когда списка мало; при необходимости попроси picture. Действуй только инструментами, по одному-три за раз.
+На каждом шаге ты видишь одно окно: список того, что в нём есть (номер, что это, надпись). Снимок бывает, когда списка мало; при необходимости попроси picture: тогда будут снимки этого окна после каждого шага. Действуй только инструментами, по одному-три за раз.
 - Сначала выбери программу: open_app, open_site или switch_to.
 - Есть в списке: click по номеру, для текста write. Нужна картинка: picture отдельным вызовом. Чего-то в списке нет, а на снимке видно: click_at. Там x и y это доли ширины и высоты снимка от 0 до 1000.
 - Серое на снимке это чужие окна, их тебе не видно.
@@ -138,7 +140,8 @@ public sealed class Work
     {
         _task = task;
         var clock = Stopwatch.StartNew();
-        View view = Look();
+        IntPtr pictureWindow = IntPtr.Zero;
+        View view = Look(pictureWindow);
         // С чем сравнивать, когда скажет «готово»: то, что было до работы, ничего не доказывает.
         HashSet<string> first = Marks(view);
         string program = view.Exe;
@@ -159,7 +162,7 @@ public sealed class Work
                 continue;
             }
             talk.Add(reply.Message);
-            bool acted = false, stop = false, wantPicture = false;
+            bool acted = false, stop = false;
             var did = new List<string>();
             foreach (Call call in reply.Calls)
             {
@@ -172,8 +175,8 @@ public sealed class Work
                 }
                 else if (call.Name == "picture")
                 {
-                    wantPicture = !_blind && view.Exe != "" && !view.Things.Any(t => t.Password);
-                    what = wantPicture ? "посмотри следующий вид" : "снимок недоступен: работай по списку или позови человека";
+                    pictureWindow = !_blind && view.Exe != "" && !view.Things.Any(t => t.Password) ? view.Window : IntPtr.Zero;
+                    what = pictureWindow != IntPtr.Zero ? "посмотри следующий вид" : "снимок недоступен: работай по списку или позови человека";
                     did.Add("picture");
                     stop = true; // координаты допустимы только после нового вида
                 }
@@ -214,7 +217,8 @@ public sealed class Work
             // Листать и стирать подряд нормально, а жать одну и ту же кнопку нет.
             int same = did.All(d => d.StartsWith("key ", StringComparison.Ordinal) || d.StartsWith("scroll ", StringComparison.Ordinal)) ? 8 : 3;
             if (did.Count > 0 && rounds.Count >= same && rounds.Skip(rounds.Count - same).Distinct().Count() == 1) throw new StopException("Раз за разом делаю одно и то же, не выходит. Остановился.");
-            view = Look(wantPicture);
+            view = Look(pictureWindow);
+            if (_blind || view.Window != pictureWindow || view.Things.Any(t => t.Password)) pictureWindow = IntPtr.Zero;
             if (view.Exe != program)
             {
                 (program, first, _inside) = (view.Exe, Marks(view), 0);
@@ -231,9 +235,9 @@ public sealed class Work
     /// Взгляд без пароля. Поле под паролем узнаём и по названию: человек мог нажать «показать пароль», и для Windows это уже обычное поле.
     /// Рядом с ним нет ни снимка, ни текста страницы, ни надписей внутри поля.
     /// </summary>
-    View Look(bool forcePicture = false)
+    View Look(IntPtr pictureWindow)
     {
-        View view = _room.Look(!_blind, forcePicture);
+        View view = _room.Look(!_blind, pictureWindow);
         List<Rectangle> closed = view.Things.Where(t => t.Password).Select(t => t.Box).ToList();
         if (closed.Count == 0) return view;
         view.Picture = new byte[0];
