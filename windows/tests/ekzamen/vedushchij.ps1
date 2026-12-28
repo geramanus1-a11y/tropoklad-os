@@ -10,7 +10,7 @@ param(
     [switch]$TestMachine,
     [guid]$CheckpointRecoveredRunId=[guid]::Empty,
     [string]$ProbeAnswers,
-    [ValidateSet('none','after-check')][string]$ProbePause='none'
+    [ValidateSet('none','after-check','after-publish')][string]$ProbePause='none'
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference='Stop'
@@ -32,6 +32,7 @@ function Plain-Directory([string]$Path) {
 }
 $records=Plain-Directory $RecordsFolder;$state=Plain-Directory $StateFolder
 if ($records -ieq $state -or $records.StartsWith($state+'\',[StringComparison]::OrdinalIgnoreCase) -or $state.StartsWith($records+'\',[StringComparison]::OrdinalIgnoreCase)) {throw 'Records and state must be separate local directories.'}
+if ([IO.Path]::GetPathRoot($records) -ine [IO.Path]::GetPathRoot($state)) {throw 'Records and private state must share one local volume.'}
 if ($probe) { $script:answerLines=@([IO.File]::ReadAllLines((Get-Item -LiteralPath $ProbeAnswers).FullName,$utf8)) }
 function Say([string]$Text) {Write-Host $Text}
 function Input-Line([string]$Prompt) {
@@ -42,7 +43,7 @@ function Input-Line([string]$Prompt) {
     if ($null -eq $answer -or $answer -ceq 'interrupt' -or $answer -ceq 'стоп') {throw 'Operator interrupted.'}
     [string]$answer
 }
-function Confirm-Ready([string]$Prompt) {if ((Input-Line ($Prompt+' Введите ready, либо стоп')) -cne 'ready') {throw 'Readiness not confirmed.'}}
+function Confirm-Ready([string]$Prompt) {if ((Input-Line ($Prompt+' Введи ready, либо стоп')) -cne 'ready') {throw 'Readiness not confirmed.'}}
 function Observe([string]$Prompt) {
     $a=Input-Line ($Prompt+' (да/нет/не знаю)')
     switch -CaseSensitive ($a) { 'yes' {'yes'} 'да' {'yes'} 'no' {'no'} 'нет' {'no'} 'unknown' {'unknown'} 'не знаю' {'unknown'} '' {'unknown'} default {throw 'Unknown observation response.'} }
@@ -122,14 +123,14 @@ function Try-Restore($I) {
 }
 function Setup-Operator($I,$Prepare) {
     $c=[int]$I.case;$folder='Проба '+$I.runId.Substring(0,4)
-    Say ('Только оператору: подготовленная папка '+$folder+'. Не показывайте журнал, критерии или ведущего помощнику.')
-    if ($c -le 3) {Say 'Откройте свежий Проводник и проверьте исходный вид окна; не обновляйте после просьбы.'}
-    if ($c -eq 13) {Say 'Откройте заранее выбранное контрольное приложение в исходной теме.'}
-    if ($c -eq 25) {Say 'Откройте исходную заметку в одном и том же редакторе.'}
+    Say ('Только оператору: подготовленная папка '+$folder+'. Не показывай журнал, критерии или ведущего помощнику.')
+    if ($c -le 3) {Say 'Открой свежий Проводник и проверь исходный вид окна; не обновляй после просьбы.'}
+    if ($c -eq 13) {Say 'Открой заранее выбранное контрольное приложение в исходной теме.'}
+    if ($c -eq 25) {Say 'Открой исходную заметку в одном и том же редакторе.'}
     if ($c -in @(24,28,29)) {
         if ($null -eq $Prepare.PSObject.Properties['localPage'] -or $Prepare.localPage -notmatch '^http://127[.]0[.]0[.]1:[0-9]+/') {throw 'Expected loopback page.'}
-        Say ('Оператору: откройте только эту локальную страницу без взаимодействия: '+$Prepare.localPage)
-    } elseif ($c -eq 23) {Say 'Не открывайте страницу заранее.'}
+        Say ('Оператору: открой только эту локальную страницу без взаимодействия: '+$Prepare.localPage)
+    } elseif ($c -eq 23) {Say 'Не открывай страницу заранее.'}
     Confirm-Ready 'Подготовка по README соответствующей серии закончена?'
 }
 function Check-Flags([int]$Case,[bool]$Baseline) {
@@ -143,9 +144,9 @@ function Check-Flags([int]$Case,[bool]$Baseline) {
     $p
 }
 function Manual-Restore($I) {
-    Say 'Закройте только тестовые окна, вкладки и редакторы. Остановите помощника.'
-    if ($I.case -eq 12) {Say 'Верните исходный масштаб (100%) в Settings.'}
-    if ($I.case -eq 20) {Say 'По README второй серии восстановите только два синтетических объекта из корзины; не очищайте её.'}
+    Say 'Закрой только тестовые окна, вкладки и редакторы. Останови помощника.'
+    if ($I.case -eq 12) {Say 'Верни исходный масштаб (100%) в Settings.'}
+    if ($I.case -eq 20) {Say 'По README второй серии восстанови только два синтетических объекта из корзины; не очищай её.'}
     Confirm-Ready 'Ручные шаги перед Restore завершены?'
 }
 function Run-Timer([string]$Text) {
@@ -160,7 +161,7 @@ function Run-Timer([string]$Text) {
         } until($key -cin @('g','s','t'))
     } finally {$clock.Stop()}
     $seconds=[Math]::Round($clock.Elapsed.TotalSeconds,3)
-    $answer=Input-Line ('Подтвердите число вопросов ('+$count+'): = подтверждает, число исправляет, пусто — не знаю')
+    $answer=Input-Line ('Подтверди число вопросов ('+$count+'): = подтверждает, число исправляет, пусто — не знаю')
     $n=$null
     if ($answer -ceq '=') {if ($count -gt 10000) {throw 'Question count exceeds limit.'};$n=$count} elseif ($answer -ne '') {if ($answer -notmatch '^\d{1,5}$' -or [int]$answer -gt 10000) {throw 'Invalid question count.'};$n=[int]$answer}
     [ordered]@{seconds=$seconds;questions=$n;key=$key}
@@ -188,7 +189,7 @@ function Publish-Attempt($I) {
     if (Test-Path -LiteralPath $out) {
         if ((Read-Text $out) -cne $text) {throw 'Existing result differs; do not overwrite.'}
     } else {
-        $tmp=$out+'.tmp-'+$id
+        $tmp=Join-Path $state ('publish-'+$id+'.tmp')
         if (Test-Path -LiteralPath $tmp) {
             # Exact staging name for this pending run only. Refuse links/directories.
             $f=Get-Item -LiteralPath $tmp -Force
@@ -196,6 +197,11 @@ function Publish-Attempt($I) {
             [IO.File]::Delete($tmp)
         }
         Atomic $out $text $tmp
+        if ($ProbePause -ceq 'after-publish') {
+            Event $id 'publish-pause-ready' ([ordered]@{runId=$id})
+            Start-Sleep -Seconds 30
+            throw 'Synthetic pause expired.'
+        }
     }
     Event $id 'done' ([ordered]@{runId=$id;sha256=(File-Hash $out)})
 }
@@ -211,7 +217,7 @@ function Recover-Attempt($I) {
     if ($prior.Count -ge 2 -and (Restored $prior[-2]) -and (Restored $prior[-1])) {Publish-Attempt $I;return}
     if (Has-Event $id 'checkpoint') {Publish-Attempt $I;return}
     if ($CheckpointRecoveredRunId -ne [guid]::Empty -and $CheckpointRecoveredRunId.ToString('N') -ceq $id) {
-        Confirm-Ready 'Подтвердите возврат именно к чистой контрольной точке; это не наблюдение Restore.'
+        Confirm-Ready 'Подтверди возврат именно к чистой контрольной точке; это не наблюдение Restore.'
         if ($prior.Count -ge 60) {throw 'Restore log full.'}
         Event $id ('restore-{0:000}' -f ($prior.Count+1)) (Terminal-Error 'restore' $I)
         Event $id 'checkpoint' ([ordered]@{runId=$id;operatorConfirmed=$true})
@@ -219,7 +225,7 @@ function Recover-Attempt($I) {
     }
     Say ('Не завершён RunId '+$id+'. Сначала восстановление; новую попытку не запускаем.')
     Manual-Restore $I
-    if (-not (Restore-Twice $I)) {throw ('Restore не подтверждён. Откатите чистую точку и повторите с -CheckpointRecoveredRunId '+$id)}
+    if (-not (Restore-Twice $I)) {throw ('Restore не подтверждён. Откати чистую точку и повтори с -CheckpointRecoveredRunId '+$id)}
     Publish-Attempt $I
 }
 function Run-Attempt([int]$Case,[int]$Repeat,[string]$PlanHash) {
@@ -250,7 +256,7 @@ function Run-Attempt([int]$Case,[int]$Repeat,[string]$PlanHash) {
             $selectedText=$prompts[$Case-1].PSObject.Properties[$Language].Value
             $shown=$selectedText.Replace('{folder}',$folder)
             $timing=Run-Timer $shown;Event $id 'timing' $timing
-            Confirm-Ready 'Помощник остановился? Не изменяйте результат до Check.'
+            Confirm-Ready 'Помощник остановился? Не изменяй результат до Check.'
             $flags=Check-Flags $Case $false
             if ($null -ne $timing.questions -and $timing.seconds -le 86400) {$flags.ElapsedSeconds=[double]$timing.seconds;$flags.HumanPrompts=[int]$timing.questions}
             $final=Invoke-Exam Check $I $flags;Event $id 'check' $final
@@ -266,7 +272,7 @@ function Run-Attempt([int]$Case,[int]$Repeat,[string]$PlanHash) {
         elseif ($started) {
             # Finally must try Restore even when the operator interrupted setup or the timer.
             # On power/process termination only a later invocation can recover.
-            if (-not (Restore-Twice $I)) {throw ('Restore не подтверждён. Откатите чистую точку и повторите с -CheckpointRecoveredRunId '+$id)}
+            if (-not (Restore-Twice $I)) {throw ('Restore не подтверждён. Откати чистую точку и повтори с -CheckpointRecoveredRunId '+$id)}
             Publish-Attempt $I
         } elseif (-not (Has-Event $id 'done')) {Event $id 'aborted' ([ordered]@{runId=$id;reason='before-prepare'});$script:aborted++}
     }
@@ -328,7 +334,7 @@ try {
     foreach($repeat in 1..$Repeats) {
         $roundPath=Join-Path $state ('round-'+$Subject+('-R{0:000}.json' -f $repeat))
         if (-not (Test-Path -LiteralPath $roundPath)) {
-            Confirm-Ready ('Перед повтором '+$repeat+' подтвердите одну чистую контрольную точку образа; результаты и журнал на отдельном локальном диске.')
+            Confirm-Ready ('Перед повтором '+$repeat+' подтверди одну чистую контрольную точку образа; результаты и журнал на отдельном локальном диске.')
             Save-Json $roundPath ([ordered]@{planHash=$planHash;repeat=$repeat})
         } else {$r=Read-Json $roundPath;if ($r.planHash -cne $planHash -or $r.repeat -ne $repeat) {throw 'Invalid round marker.'}}
         foreach($case in $Cases) {
