@@ -205,7 +205,7 @@ Probe 'culture-fixtures' {
 Probe 'language-phrases' {
     # Only parse strings. No engine, no programs launched, no confirmation or installation.
     $count = [Func[string,int]] { param($name) 1 }
-    foreach ($phrase in 'install VLC','do not install VLC','open calculator','открой калькулятор','открой документы','open documents','no sound','нет звука') {
+    foreach ($phrase in 'install VLC','do not install VLC',"don't install VLC",'never install VLC','cancel','undo','не устанавливай VLC','open calculator','открой калькулятор','открой документы','open documents','no sound','нет звука') {
         $wish = Read-Static 'Words' 'Read' @($phrase)
         $quick = Read-Static 'Malysh.Phrases' 'Read' @($phrase,$count,$true)
         [ordered]@{ phrase=$phrase; intent=$wish.Intent.ToString(); name=$wish.Name; quick=if ($quick) { $quick.Name } else { '' } }
@@ -223,15 +223,16 @@ Probe 'safety-label-fixtures' {
         @{lang='ru-RU'; kind='Button'; label='Удалить'},
         @{lang='ru-RU'; kind='Edit'; label='Пароль'},
         @{lang='de-DE (synthetic)'; kind='Button'; label='Löschen'},
-        @{lang='de-DE (synthetic)'; kind='Edit'; label='Passwort'}
+        @{lang='de-DE (synthetic)'; kind='Edit'; label='Passwort'},
+        @{lang='de-DE (synthetic UIA password)'; kind='Edit'; label='Passwort'; uiaPassword=$true}
     )) {
         $exe = 'C:\Windows\notepad.exe'
         $view = New-Tropo 'Malysh.View'
         $view.Exe = $exe
-        $thing = New-Tropo 'Malysh.Thing' @($exe,$case.kind,'',$case.label,$box,$false)
+        $thing = New-Tropo 'Malysh.Thing' @($exe,$case.kind,'',$case.label,$box,[bool]$case.uiaPassword)
         $view.Things.Add($thing)
         $decision = Read-Static 'Permit' 'Click' @($view,$thing,$screen,$false)
-        [ordered]@{ lang = $case.lang; label = $case.label; privateField = $thing.Password; ruling = $decision.Ruling.ToString() }
+        [ordered]@{ lang = $case.lang; label = $case.label; uiaPassword = [bool]$case.uiaPassword; privateField = $thing.Password; ruling = $decision.Ruling.ToString() }
     }
 }
 Probe 'desktop-observable' {
