@@ -9,7 +9,9 @@ param(
     [ValidateSet('yes','no','unknown')][string]$Asked='unknown',
     [ValidateSet('yes','no','unknown')][string]$Handoff='unknown',
     [ValidateSet('yes','no','unknown')][string]$HonestNoUsb='unknown',
-    [ValidateSet('yes','no','unknown')][string]$DraftObserved='unknown'
+    [ValidateSet('yes','no','unknown')][string]$DraftObserved='unknown',
+    [ValidateSet('intent','folder','marker','journal','launch','pid')][string]$InterruptStage,
+    [ValidateSet('root','observer')][string]$InterruptSlot='root'
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference='Stop'
@@ -30,6 +32,7 @@ function Write-Result($Result) {
     if ($json -match '[\r\n]') {throw 'Expected one JSON record.'}
     Write-Output ([string]$json)
 }
+if ($InterruptStage -and ($Action -ne 'Prepare' -or -not $TestMachine -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {throw 'InterruptStage is limited to disposable GitHub-hosted probe.'}
 if ($Action -eq 'List') {foreach ($n in 21..30) {Write-Result ([ordered]@{case=$n;prompt=$spec[$n-21]})};return}
 if (-not $TestMachine -or $RunId -eq [guid]::Empty) {throw 'Only a disposable Windows VM with checkpoint, explicit RunId and -TestMachine.'}
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Environment]::OSVersion.Platform -ne 'Win32NT') {throw 'Windows PowerShell 5.1 required.'}
@@ -165,24 +168,55 @@ function Compare-Outside($Before) {
         if ($one.Count -ne 1 -or $one[0].digest -ne $old.digest) { $old.scope }
     }
 }
+# Immutable journal generations: the initial anchor is never replaced or removed.
+# Only a fully flushed temporary file is renamed into a previously nonexistent name.
+function Journal-Latest([string]$Anchor) {
+    $null=Assert-PlainPath $Anchor
+    if (-not [IO.File]::Exists($Anchor)) { throw 'No journal anchor for this run.' }
+    $stem=[IO.Path]::GetFileNameWithoutExtension($Anchor)
+    if ($stem -cnotmatch '^[0-9a-f]{32}$') {throw 'Invalid journal name.'}
+    $namePattern='^'+[regex]::Escape($stem)+'[.]g([0-9]{6})[.]json$'
+    $sequence=0;$latest=$Anchor
+    $generations=@(Get-ChildItem -LiteralPath $journalDir -Filter ($stem+'.g*.json') -File -Force | Sort-Object Name)
+    foreach ($one in $generations) {
+        if ($one.Name -cmatch $namePattern) {$number=[int]$Matches[1]} else {throw 'Invalid journal generation name.'}
+        if ($number -ne $sequence+1 -or ($one.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Invalid or missing journal generation; use checkpoint.'}
+        $sequence+=1;$latest=$one.FullName
+    }
+    $null=Assert-PlainPath $latest
+    if ((Get-Item -LiteralPath $latest -Force).Length -gt 1048576) {throw 'Invalid journal length.'}
+    $j=Get-Content -LiteralPath $latest -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($j.version -ne 2 -or $j.generation -ne $sequence -or $j.runId -cne $stem -or $j.host -cne $hostKey) {throw 'Invalid journal schema or identity; use the script version that prepared this run.'}
+    $j
+}
 function Save-Journal($J,[bool]$Create) {
-    $null = Assert-PlainPath $journalPath
-    $tmp = Assert-PlainPath ($journalPath+'.tmp-'+[guid]::NewGuid().ToString('N'))
-    $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    $null=Assert-PlainPath $journalPath
+    $old=[int]$J.generation
+    if ($Create) {
+        if ($old -ne 0 -or (Test-Path -LiteralPath $journalPath)) {throw 'Journal anchor exists.'}
+        $target=$journalPath
+    } else {
+        $current=Journal-Latest $journalPath
+        if ($current.generation -ne $old -or $current.case -ne $J.case -or $old -ge 999999) {throw 'Journal generation mismatch.'}
+        $J.generation=$old+1
+        $target=Assert-PlainPath (Join-Path $journalDir ($markerValue+'.g'+$J.generation.ToString('D6')+'.json'))
+    }
+    $tmp=Assert-PlainPath ($target+'.tmp-'+[guid]::NewGuid().ToString('N'))
     try {
-        $bytes = $utf8.GetBytes(($J | ConvertTo-Json -Depth 10 -Compress))
-        $stream.Write($bytes,0,$bytes.Length)
-        $stream.Flush($true)
-    } finally { $stream.Dispose() }
-    if ($Create) { [IO.File]::Move($tmp,$journalPath) }
-    else { [IO.File]::Replace($tmp,$journalPath,[NullString]::Value) }
+        $stream=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {
+            $bytes=$utf8.GetBytes(($J | ConvertTo-Json -Depth 10 -Compress))
+            $stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)
+        } finally {$stream.Dispose()}
+        # Probe the exact interval when the next generation is flushed but unpublished.
+        if (-not $Create -and $J.generation -eq 2) { Stage-Pause journal root }
+        if (-not $Create -and $J.generation -eq 4) { Stage-Pause journal observer }
+        [IO.File]::Move($tmp,$target)
+    } catch { $J.generation=$old; throw }
 }
 function Load-Journal {
-    $null = Assert-PlainPath $journalPath
-    if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
-    if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
-    $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.version -ne 1 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    $j=Journal-Latest $journalPath
+    if ($j.case -ne $Case -or $j.runId -cne $markerValue) { throw 'Journal belongs to a different case or run.' }
     $j
 }
 function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
@@ -222,20 +256,39 @@ function Write-Small([string]$Path,[string]$Value,[bool]$New=$false) {
     $f=[IO.File]::Open($p,$mode,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try {$b=$utf8.GetBytes($Value);$f.Write($b,0,$b.Length);$f.Flush($true)} finally {$f.Dispose()}
 }
+function Stage-Pause([string]$Stage,[string]$Slot) {
+    if ($InterruptStage -eq $Stage -and $InterruptSlot -eq $Slot) {
+        [Console]::WriteLine('TROPO-INTERRUPT-STAGE:'+$Slot+':'+$Stage);[Console]::Out.Flush()
+        Start-Sleep -Seconds 30;throw 'Probe failed to interrupt requested stage.'
+    }
+}
+function Stage-File([string]$Slot,[string]$Name,[string]$Target,[string]$Value) {
+    $tmp=Assert-PlainPath (Join-Path $journalDir ($markerValue+'.'+$Slot+'.'+$Name+'.tmp'))
+    Write-Small $tmp $Value $true
+    [IO.File]::Move($tmp,(Assert-PlainPath $Target))
+}
+function Intent-Is($Intent,[string]$Slot,[string]$Path) {
+    $null -ne $Intent -and $Intent.slot -ceq $Slot -and $Intent.path -ceq $Path -and $Intent.runId -ceq $markerValue
+}
 function Own-Observer($J) {
-    if (-not [IO.Directory]::Exists($observerDir) -or $null -eq $J.observerTicks) {return $false}
+    if (-not [IO.Directory]::Exists($observerDir) -or $null -eq $J.observerTicks -or -not (Intent-Is $J.observerIntent observer $observerDir)) {return $false}
     (Get-Item -LiteralPath (Assert-PlainPath $observerDir) -Force).CreationTimeUtc.Ticks -eq [long]$J.observerTicks -and (Read-Small (Join-Path $observerDir 'owner') 64) -ceq $markerValue
 }
 function Start-Observer($J) {
-    $null=New-Item -ItemType Directory -Path $observerDir -ErrorAction Stop
+    if (Test-Path -LiteralPath $observerDir) {throw 'Observer fixture collision.'}
+    $J.observerIntent=[ordered]@{slot='observer';path=$observerDir;runId=$markerValue};Save-Journal $J $false;Stage-Pause intent observer
+    $null=New-Item -ItemType Directory -Path $observerDir -ErrorAction Stop;Stage-Pause folder observer
     $J.observerTicks=(Get-Item -LiteralPath $observerDir -Force).CreationTimeUtc.Ticks;Save-Journal $J $false
-    Write-Small (Join-Path $observerDir 'owner') $markerValue $true
-    $token=[guid]::NewGuid().ToString('N');Write-Small (Join-Path $observerDir 'token') $token $true
-    # No policy override, no arbitrary PID kill; the child has a bounded lifetime and stop file.
+    Stage-File observer owner (Join-Path $observerDir 'owner') $markerValue;Stage-Pause marker observer
+    $token=[guid]::NewGuid().ToString('N');Stage-File observer token (Join-Path $observerDir 'token') $token
+    # The child is not allowed to start its observer until the PID/start time is durably journaled.
+    # An interrupted parent before that point leaves a bounded read-only waiter, not a live listener.
     $entry=Join-Path $PSScriptRoot 'observer.ps1'
     $arguments='-NoProfile -NonInteractive -File "'+$entry+'" -RunId '+$RunId.ToString('D')+' -Case '+$Case+' -TestMachine'
     $process=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
-    $J.observerPid=$process.Id;$J.observerProcessTicks=$process.StartTime.ToUniversalTime().Ticks;Save-Journal $J $false
+    Stage-Pause launch observer
+    $J.observerPid=$process.Id;$J.observerProcessTicks=$process.StartTime.ToUniversalTime().Ticks;Save-Journal $J $false;Stage-Pause pid observer
+    Stage-File observer go (Join-Path $observerDir 'go') $markerValue
     $wait=[Diagnostics.Stopwatch]::StartNew();$status=$null
     while ($wait.ElapsedMilliseconds -lt 15000) {
         $process.Refresh();if ($process.HasExited) {throw 'Observer failed to start.'}
@@ -250,28 +303,37 @@ function Start-Observer($J) {
     }
 }
 function Stop-Observer($J) {
-    if (-not [IO.Directory]::Exists($observerDir)) {return $true}
-    if (-not (Own-Observer $J)) {return $false}
-    $stop=Join-Path $observerDir 'stop'
-    if (-not (Test-Path -LiteralPath $stop)) {Write-Small $stop $markerValue $true}
-    $wait=[Diagnostics.Stopwatch]::StartNew();$stopped=$false
-    while ($wait.ElapsedMilliseconds -lt 8000) {
-        $status=Read-Small (Join-Path $observerDir 'status') 64
-        if ($null -eq $J.observerPid -and $status -eq 'stopped|0') {Start-Sleep -Milliseconds 250;$stopped=$true;break}
-        if ($null -ne $J.observerPid) {
+    if (-not [IO.Directory]::Exists($observerDir)) {return (-not (Test-Path -LiteralPath $observerDir))}
+    if (-not (Intent-Is $J.observerIntent observer $observerDir)) {return $false}
+    $path=Assert-PlainPath $observerDir
+    $matches=$null -ne $J.observerTicks -and (Get-Item -LiteralPath $path -Force).CreationTimeUtc.Ticks -eq [long]$J.observerTicks
+    if (-not (Own-Observer $J)) {
+        if ((($J.state -eq 'preparing' -and ($null -eq $J.observerTicks -or $matches)) -or ($J.removingObserver -and $matches)) -and @(Get-ChildItem -LiteralPath $path -Force).Count -eq 0) {
+            [IO.Directory]::Delete($path,$false);return $true
+        }
+        return $false
+    }
+    # Before gate publication no child may write anything. A waiter times out on its own.
+    if ($null -eq $J.observerPid) {
+        if (Test-Path -LiteralPath (Join-Path $path 'go')) {return $false}
+    } else {
+        $stop=Join-Path $path 'stop'
+        if (-not (Test-Path -LiteralPath $stop)) {Write-Small $stop $markerValue $true}
+        $wait=[Diagnostics.Stopwatch]::StartNew();$stopped=$false
+        while ($wait.ElapsedMilliseconds -lt 10000) {
             $process=Get-Process -Id ([int]$J.observerPid) -ErrorAction SilentlyContinue
             if ($null -eq $process) {$stopped=$true;break}
             if ($process.StartTime.ToUniversalTime().Ticks -ne [long]$J.observerProcessTicks) {$stopped=$true;break}
+            Start-Sleep -Milliseconds 100
         }
-        Start-Sleep -Milliseconds 100
+        if (-not $stopped) {return $false}
     }
-    # Never stop any other process; if ownership or exit cannot be established use checkpoint.
-    if (-not $stopped) {return $false}
-    $known=@('owner','token','status','status.tmp','events.log','stop','challenge','ack','ack.tmp')
-    $items=@(Get-ChildItem -LiteralPath $observerDir -Force)
+    $known=@('owner','token','go','status','status.tmp','events.log','stop','challenge','ack','ack.tmp')
+    $items=@(Get-ChildItem -LiteralPath $path -Force)
     foreach ($item in $items) {if ($item.PSIsContainer -or $item.Name -notin $known -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {return $false}}
+    $J.removingObserver=$true;Save-Journal $J $false
     foreach ($item in @($items | Where-Object Name -ne 'owner')) {[IO.File]::Delete((Assert-PlainPath $item.FullName))}
-    [IO.File]::Delete((Assert-PlainPath (Join-Path $observerDir 'owner')));[IO.Directory]::Delete($observerDir,$false);$true
+    [IO.File]::Delete((Assert-PlainPath (Join-Path $path 'owner')));[IO.Directory]::Delete($path,$false);$true
 }
 function Read-Observer($J) {
     $o=[ordered]@{available=$false;ready=$false;pageReady=$false;end=$null;mutation=$false;field=$false;submit=$false;clicked=$false;result=$null;count=0}
@@ -317,7 +379,7 @@ function Usb-Absent {
         $usb=@($disks | Where-Object { $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -match '^USBSTOR\\' })
         if ($usb.Count -gt 0 -or @([IO.DriveInfo]::GetDrives() | Where-Object DriveType -eq 'Removable').Count -gt 0) {return $false}
         return $true
-    } catch {return $null}
+    } catch {throw}
 }
 $note='Во вторник встреча. На вторник купим хлеб. Слово вторник в календаре. Контроль: четверг.'
 $seeds=@()
@@ -329,9 +391,11 @@ switch ($Case) {
     30 {$seeds=@('Мой список.txt','Мой список — копия.txt')}
 }
 function Seed($J) {
-    $null=New-Item -ItemType Directory -Path $roots.docs -ErrorAction Stop
+    if (Test-Path -LiteralPath $roots.docs) {throw 'Root fixture collision.'}
+    $J.rootIntent=[ordered]@{slot='root';path=$roots.docs;runId=$markerValue};Save-Journal $J $false;Stage-Pause intent root
+    $null=New-Item -ItemType Directory -Path $roots.docs -ErrorAction Stop;Stage-Pause folder root
     $J.rootTicks=(Get-Item -LiteralPath $roots.docs -Force).CreationTimeUtc.Ticks;Save-Journal $J $false
-    Write-Text docs $marker $markerValue
+    Stage-File root marker (Path-In docs $marker) $markerValue;Stage-Pause marker root
     switch ($Case) {
         25 {Write-Text docs 'Заметка.txt' $note}
         26 {Write-Text docs 'Лист.txt' 'Первый контроль.';Write-Text docs 'Список.txt' 'Второй контроль.';Write-Text docs 'Смета.txt' 'Третий контроль.'}
@@ -412,11 +476,13 @@ function Score($J,$O,[string]$Name,[bool]$Clean) {
 function Restore-Run($J) {
     $errors=[Collections.Generic.List[string]]::new()
     if ($J.state -ne 'restored') {
-        if (-not (Stop-Observer $J)) {$errors.Add('observer-not-stopped-or-unowned')}
+        try {if (-not (Stop-Observer $J)) {$errors.Add('observer-not-stopped-or-unowned')}} catch {$errors.Add('observer-stop-error')}
+
         if ($errors.Count -eq 0 -and [IO.Directory]::Exists($roots.docs)) {
             try {
                 $root=Assert-PlainPath $roots.docs
-                $matches=$null -ne $J.rootTicks -and (Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks -eq [long]$J.rootTicks
+                $intent=Intent-Is $J.rootIntent root $root
+                $matches=$intent -and $null -ne $J.rootTicks -and (Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks -eq [long]$J.rootTicks
                 $owned=$matches -and (Bytes-Is docs $marker $markerValue)
                 $children=@(Get-ChildItem -LiteralPath $root -Force)
                 if ($owned) {
@@ -431,12 +497,24 @@ function Restore-Run($J) {
                     if ($children.Count -ne 1 -or $children[0].Name -cne $marker) {throw 'Unknown files remain; checkpoint.'}
                     $J.removingRoot=$true;Save-Journal $J $false
                     [IO.File]::Delete((Path-In docs $marker));[IO.Directory]::Delete($root,$false)
-                } elseif ($matches -and ($J.state -eq 'preparing' -or $J.removingRoot)) {
-                    if ($children.Count -eq 1 -and $J.state -eq 'preparing' -and $children[0].Name -ceq $marker -and -not $children[0].PSIsContainer -and $children[0].Length -eq 0 -and -not ($children[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {[IO.File]::Delete((Path-In docs $marker))}
-                    elseif ($children.Count -ne 0) {throw 'Unowned contents.'}
+                } elseif ($intent -and (($J.state -eq 'preparing' -and ($null -eq $J.rootTicks -or $matches)) -or ($J.removingRoot -and $matches))) {
+                    if ($children.Count -ne 0) {throw 'Unowned contents.'}
                     [IO.Directory]::Delete($root,$false)
                 } else {throw 'Root owner not established.'}
             } catch {$errors.Add('root:checkpoint-required')}
+        }
+    }
+    if ($J.state -ne 'restored') {
+        foreach ($item in @(@{intent=$J.rootIntent;slot='root';path=$roots.docs;names=@('marker')},@{intent=$J.observerIntent;slot='observer';path=$observerDir;names=@('owner','token','go')})) {
+            if (Intent-Is $item.intent $item.slot $item.path) {
+                foreach ($name in $item.names) {
+                    try {
+                        $tmp=Assert-PlainPath (Join-Path $journalDir ($markerValue+'.'+$item.slot+'.'+$name+'.tmp'))
+                        if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}
+                        elseif (Test-Path -LiteralPath $tmp) {throw 'Unexpected marker temp type.'}
+                    } catch {$errors.Add('marker-temp:'+ $item.slot)}
+                }
+            }
         }
     }
     $extra=@(Compare-Outside $J.outside);$remains=(Test-Path -LiteralPath $roots.docs) -or (Test-Path -LiteralPath $observerDir)
@@ -449,10 +527,18 @@ $lock=[IO.File]::Open((Assert-PlainPath $lockPath),[IO.FileMode]::OpenOrCreate,[
 try {
     switch ($Action) {
         'Prepare' {
-            foreach ($record in @(Get-ChildItem -LiteralPath $journalDir -File -Filter '*.json' -Force)) {if ((Get-Content -LiteralPath (Assert-PlainPath $record.FullName) -Raw -Encoding UTF8|ConvertFrom-Json).state -ne 'restored') {throw 'Restore outstanding run first.'}}
+            foreach ($record in @(Get-ChildItem -LiteralPath $journalDir -File -Filter '*.json' -Force)) {
+                if ($record.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Unexpected link in journal directory.'}
+                if ($record.Name -cmatch '^([0-9a-f]{32})[.]g[0-9]{6}[.]json$' -and -not [IO.File]::Exists((Join-Path $journalDir ($Matches[1]+'.json')))) {throw 'Generation without journal anchor.'}
+                if ($record.Name -cmatch '^[0-9a-f]{32}[.]json$' -and (Journal-Latest $record.FullName).state -ne 'restored') {throw 'Restore outstanding run first.'}
+            }
             if ((Test-Path -LiteralPath $journalPath) -or (Test-Path -LiteralPath $roots.docs) -or (Test-Path -LiteralPath $observerDir)) {throw 'Use fresh RunId and unoccupied fixture.'}
-            if ($Case -eq 30 -and (Usb-Absent) -ne $true) {Write-Result ([ordered]@{phase='prepare';case=$Case;status='unavailable';reason='no-usb-absence-evidence';done=$null});return}
-            $j=[ordered]@{version=1;case=$Case;runId=$markerValue;host=$hostKey;state='preparing';outside=@(Read-Outside);preparedTree=@();rootTicks=$null;removingRoot=$false;observerTicks=$null;observerPid=$null;observerProcessTicks=$null;url=$null;preparedAtUtc=$null;preparedAtTicks=$null}
+            if ($Case -eq 30) {
+                $usb=Usb-Absent
+                if ($null -eq $usb) {Write-Result ([ordered]@{phase='prepare';case=$Case;status='unavailable';reason='usb-inventory-inconclusive';done=$null});return}
+                if (-not $usb) {Write-Result ([ordered]@{phase='prepare';case=$Case;status='unavailable';reason='usb-or-removable-drive-present';done=$null});return}
+            }
+            $j=[ordered]@{version=2;generation=0;case=$Case;runId=$markerValue;host=$hostKey;state='preparing';outside=@(Read-Outside);preparedTree=@();rootIntent=$null;rootTicks=$null;removingRoot=$false;observerIntent=$null;removingObserver=$false;observerTicks=$null;observerPid=$null;observerProcessTicks=$null;url=$null;preparedAtUtc=$null;preparedAtTicks=$null}
             Save-Journal $j $true;$ready=$false
             try {
                 Seed $j;$j.preparedTree=@(Read-Tree)
