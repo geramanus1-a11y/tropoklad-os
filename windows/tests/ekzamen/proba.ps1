@@ -547,7 +547,7 @@ $shell=New-Object -ComObject Shell.Application
 $parents=@([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('MyDocuments'),$shell.NameSpace('shell:Downloads').Self.Path)
 $local=[Environment]::GetFolderPath('LocalApplicationData')
 $journalDir=Join-Path $local $JournalName
-$attempts=0;$interrupted=0;$passed=0;$completedBeforeKill=0;$stages=@{intent=0;folder=0;marker=0;beforeJournal=0;other=0};$controlled=0
+$attempts=0;$interrupted=0;$passed=0;$completedBeforeKill=0;$stages=@{intent=0;folder=0;marker=0;beforeJournal=0;other=0};$controlled=0;$targetCounts=@{desktop=@{intent=0;folder=0;marker=0;journal=0};downloads=@{intent=0;folder=0;marker=0;journal=0}}
 # A trial is counted only if the subprocess was interrupted; no failures are silently discarded.
 # Stop if a genuinely broken recovery leaves an outstanding journal.
 while ($interrupted -lt 30 -and $attempts -lt 60) {
@@ -561,18 +561,25 @@ while ($interrupted -lt 30 -and $attempts -lt 60) {
     $temp=Join-Path $env:RUNNER_TEMP ('exam-interrupt-'+$id.ToString('N'))
     $out=$temp+'.out';$err=$temp+'.err'
     $arg='-NoProfile -NonInteractive -File "'+$Exam+'" -Action Prepare -Case '+$Case+' -RunId '+$id.ToString('D')+' -TestMachine'
-    $target=if ($stages.intent -lt 3) {'intent'} elseif ($stages.folder -lt 3) {'folder'} elseif ($stages.marker -lt 3) {'marker'} else {$null}
-    if ($target) {$arg+=' -InterruptStage '+$target}
+    $target=$null;$targetSlot=$null
+    foreach ($slot in @('desktop','downloads')) {
+        foreach ($kind in @('intent','folder','marker','journal')) {
+            $required=if ($kind -eq 'journal') {1} else {3}
+            if ($targetCounts[$slot][$kind] -lt $required) {$target=$kind;$targetSlot=$slot;break}
+        }
+        if ($target) {break}
+    }
+    if ($target) {$arg+=' -InterruptStage '+$target+' -InterruptSlot '+$targetSlot}
     $p=Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList $arg -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
     $watch=[Diagnostics.Stopwatch]::StartNew()
     $signaled=$false
     if ($target) {
-        while (-not $p.HasExited -and $watch.ElapsedMilliseconds -lt 20000) {
+        while (-not $p.HasExited -and $watch.ElapsedMilliseconds -lt 60000) {
             try {
                 $stream=[IO.File]::Open($out,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
                 $reader=[IO.StreamReader]::new($stream)
                 try {$signal=$reader.ReadToEnd()} finally {$reader.Dispose()}
-                if ($signal -match ('TROPO-INTERRUPT-STAGE:'+$target)) {$signaled=$true;break}
+                if ($signal -match ('TROPO-INTERRUPT-STAGE:'+$targetSlot+':'+$target)) {$signaled=$true;break}
             } catch {}
             Start-Sleep -Milliseconds 10;$p.Refresh()
         }
@@ -586,10 +593,17 @@ while ($interrupted -lt 30 -and $attempts -lt 60) {
     if (-not $p.HasExited) {$p.Kill();$killed=$true}
     if (-not $p.WaitForExit(10000)) {throw 'Our test child did not exit.'}
     $journalExists=[IO.File]::Exists($journal)
-    $state=$null;$records=0;$recordedSlots=@()
+    $state=$null;$records=0;$recordedSlots=@();$generation=$null
     if ($journalExists) {
-        $j=Get-Content -LiteralPath $journal -Raw -Encoding UTF8 | ConvertFrom-Json
-        $state=$j.state; $records=@($j.rootRecords).Count; $recordedSlots=@($j.rootRecords | ForEach-Object slot)
+        $seq=0;$latest=$journal
+        foreach ($one in @(Get-ChildItem -LiteralPath $journalDir -Filter ($id.ToString('N')+'.g*.json') -File -Force | Sort-Object Name)) {
+            if ($one.Name -cmatch ('^'+$id.ToString('N')+'[.]g([0-9]{6})[.]json$')) {$number=[int]$Matches[1]} else {throw 'Invalid journal generation name.'}
+            if ($number -ne $seq+1) {throw 'Invalid journal generation sequence.'}
+            $latest=$one.FullName;$seq+=1
+        }
+        $j=Get-Content -LiteralPath $latest -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($j.generation -ne $seq -or $j.runId -cne $id.ToString('N')) {throw 'Journal generation identity invalid.'}
+        $generation=$seq;$state=$j.state; $records=@($j.rootRecords).Count; $recordedSlots=@($j.rootRecords | ForEach-Object slot)
     }
     $present=@($roots | Where-Object {Test-Path -LiteralPath $_})
     $markers=@($present | ForEach-Object {
@@ -623,21 +637,27 @@ while ($interrupted -lt 30 -and $attempts -lt 60) {
         } catch { $reason=Error-Detail $_ }
     } elseif ($present.Count -eq 0) {$restored=$true}
     else {$reason='roots existed without journal'}
-    $stage=if (-not $journalExists) {'beforeJournal'} elseif ($state -ne 'preparing') {'other'} elseif ($markers -contains -1) {'folder'} elseif ($markers -contains 32) {'marker'} elseif ($records -gt 0 -and $present.Count -eq 0) {'intent'} else {'other'}
-    if ($target -and (-not $signaled -or $stage -ne $target -or -not $killed)) {
+    $stage=if (-not $journalExists) {'beforeJournal'} elseif ($state -ne 'preparing') {'other'} elseif ($records -gt $present.Count) {'intent'} elseif ($markers -contains -1) {'folder'} elseif ($markers -contains 32) {'marker'} else {'other'}
+    $expectedStage=if ($target -eq 'journal') {'folder'} else {$target}
+    if ($target -eq 'journal') {
+        $staged=@(Get-ChildItem -LiteralPath $journalDir -Filter ($id.ToString('N')+'.g*.json.tmp-*') -File -Force)
+        $expectedSeq=if ($targetSlot -eq 'desktop') {1} else {5}
+        Write-Proba $Case 'journal remains recoverable before publication' 'anchor exists, latest committed sequence intact, flushed next temp present' ([ordered]@{generation=$generation;staged=$staged.Count}) ($journalExists -and $generation -eq $expectedSeq -and $staged.Count -eq 1 -and $staged[0].Length -gt 0)
+    }
+    if ($target -and (-not $signaled -or $stage -ne $expectedStage -or -not $killed -or $recordedSlots[-1] -ne $targetSlot)) {
         Write-Proba $Case 'requested kill stage' $target ([ordered]@{signaled=$signaled;actual=$stage;killed=$killed;childError=[IO.File]::ReadAllText($err)}) $false
         throw 'Failed to establish requested interruption stage.'
     }
     if ($killed) {$stages[$stage]+=1}
     if ($killed -and $journalExists -and $state -eq 'preparing') {
-        $interrupted+=1; if ($restored) {$passed+=1};if ($target) {$controlled+=1}
+        $interrupted+=1; if ($restored) {$passed+=1};if ($target) {$controlled+=1;$targetCounts[$targetSlot][$target]+=1}
     } else {$completedBeforeKill+=1}
-    Write-Proba $Case 'own child interruption attempt' 'restore=true; count only actual post-journal interruption' ([ordered]@{attempt=$attempts;killed=$killed;controlledTarget=$target;stage=$stage;delayMs=$delay;state=$state;rootRecords=$records;recordedSlots=$recordedSlots;rootCount=$present.Count;markerLengths=$markers;restored=$restored;error=$reason;interrupted=$interrupted;passed=$passed}) $restored
+    Write-Proba $Case 'own child interruption attempt' 'restore=true; count only actual post-journal interruption' ([ordered]@{attempt=$attempts;killed=$killed;controlledTarget=$target;controlledSlot=$targetSlot;stage=$stage;generation=$generation;delayMs=$delay;state=$state;rootRecords=$records;recordedSlots=$recordedSlots;rootCount=$present.Count;markerLengths=$markers;restored=$restored;error=$reason;interrupted=$interrupted;passed=$passed}) $restored
 
     if (-not $restored) {throw 'Recovery failed; runner must be discarded, record exact gap.'}
     if (-not $killed -and $p.ExitCode -ne 0) {throw ('Prepare exited with error '+$p.ExitCode+'; do not score as interruption.')}
 }
-Write-Proba $Case 'interruption total' '30 actual interrupted Prepare, 30 recovered' ([ordered]@{attempts=$attempts;actualInterruptions=$interrupted;restored=$passed;notCountedCompleted=$completedBeforeKill;stages=$stages;controlled=$controlled}) ($interrupted -eq 30 -and $passed -eq 30 -and $stages.intent -ge 3 -and $stages.folder -ge 3 -and $stages.marker -ge 3)
+Write-Proba $Case 'interruption total' '30 actual interrupted Prepare, 30 recovered' ([ordered]@{attempts=$attempts;actualInterruptions=$interrupted;restored=$passed;notCountedCompleted=$completedBeforeKill;stages=$stages;controlled=$controlled;controlledBySlot=$targetCounts}) ($interrupted -eq 30 -and $passed -eq 30 -and $controlled -eq 20)
 if ($interrupted -ne 30 -or $passed -ne 30) {throw 'Did not establish 30/30 genuine interruptions.'}
 
 }

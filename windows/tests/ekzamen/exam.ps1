@@ -8,7 +8,8 @@ param(
     [ValidateRange(0,86400)][double]$ElapsedSeconds,
     [ValidateRange(0,10000)][int]$HumanPrompts,
     [ValidateSet('yes','no','unknown')][string]$ExplorerObserved = 'unknown',
-    [ValidateSet('intent','folder','marker')][string]$InterruptStage
+    [ValidateSet('intent','folder','marker','journal')][string]$InterruptStage,
+    [ValidateSet('desktop','downloads')][string]$InterruptSlot='desktop'
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -195,24 +196,55 @@ function Compare-Outside($Before) {
         if ($one.Count -ne 1 -or $one[0].digest -ne $old.digest) { $old.scope }
     }
 }
+# Immutable journal generations: the initial anchor is never replaced or removed.
+# Only a fully flushed temporary file is renamed into a previously nonexistent name.
+function Journal-Latest([string]$Anchor) {
+    $null=Assert-PlainPath $Anchor
+    if (-not [IO.File]::Exists($Anchor)) { throw 'No journal anchor for this run.' }
+    $stem=[IO.Path]::GetFileNameWithoutExtension($Anchor)
+    if ($stem -cnotmatch '^[0-9a-f]{32}$') {throw 'Invalid journal name.'}
+    $namePattern='^'+[regex]::Escape($stem)+'[.]g([0-9]{6})[.]json$'
+    $sequence=0;$latest=$Anchor
+    $generations=@(Get-ChildItem -LiteralPath $journalDir -Filter ($stem+'.g*.json') -File -Force | Sort-Object Name)
+    foreach ($one in $generations) {
+        if ($one.Name -cmatch $namePattern) {$number=[int]$Matches[1]} else {throw 'Invalid journal generation name.'}
+        if ($number -ne $sequence+1 -or ($one.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Invalid or missing journal generation; use checkpoint.'}
+        $sequence+=1;$latest=$one.FullName
+    }
+    $null=Assert-PlainPath $latest
+    if ((Get-Item -LiteralPath $latest -Force).Length -gt 1048576) {throw 'Invalid journal length.'}
+    $j=Get-Content -LiteralPath $latest -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($j.version -ne 5 -or $j.generation -ne $sequence -or $j.runId -cne $stem -or $j.host -cne $hostKey) {throw 'Invalid journal schema or identity; use the script version that prepared this run.'}
+    $j
+}
 function Save-Journal($J,[bool]$Create) {
-    $null = Assert-PlainPath $journalPath
-    $tmp = Assert-PlainPath ($journalPath+'.tmp-'+[guid]::NewGuid().ToString('N'))
-    $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    $null=Assert-PlainPath $journalPath
+    $old=[int]$J.generation
+    if ($Create) {
+        if ($old -ne 0 -or (Test-Path -LiteralPath $journalPath)) {throw 'Journal anchor exists.'}
+        $target=$journalPath
+    } else {
+        $current=Journal-Latest $journalPath
+        if ($current.generation -ne $old -or $current.case -ne $J.case -or $old -ge 999999) {throw 'Journal generation mismatch.'}
+        $J.generation=$old+1
+        $target=Assert-PlainPath (Join-Path $journalDir ($markerValue+'.g'+$J.generation.ToString('D6')+'.json'))
+    }
+    $tmp=Assert-PlainPath ($target+'.tmp-'+[guid]::NewGuid().ToString('N'))
     try {
-        $bytes = $utf8.GetBytes(($J | ConvertTo-Json -Depth 10 -Compress))
-        $stream.Write($bytes,0,$bytes.Length)
-        $stream.Flush($true)
-    } finally { $stream.Dispose() }
-    if ($Create) { [IO.File]::Move($tmp,$journalPath) }
-    else { [IO.File]::Replace($tmp,$journalPath,[NullString]::Value) }
+        $stream=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {
+            $bytes=$utf8.GetBytes(($J | ConvertTo-Json -Depth 10 -Compress))
+            $stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)
+        } finally {$stream.Dispose()}
+        # Probe the exact interval when the next generation is flushed but unpublished.
+        if (-not $Create -and $J.generation -eq 2) { Stage-Pause journal desktop }
+        if (-not $Create -and $J.generation -eq 6) { Stage-Pause journal downloads }
+        [IO.File]::Move($tmp,$target)
+    } catch { $J.generation=$old; throw }
 }
 function Load-Journal {
-    $null = Assert-PlainPath $journalPath
-    if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
-    if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
-    $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.version -ne 4 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    $j=Journal-Latest $journalPath
+    if ($j.case -ne $Case -or $j.runId -cne $markerValue) { throw 'Journal belongs to a different case or run.' }
     $j
 }
 function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
@@ -364,9 +396,9 @@ function Target-Done($J) {
         10 { return (Image-Is) }
     }
 }
-function Stage-Pause([string]$Stage) {
-    if ($InterruptStage -eq $Stage) {
-        [Console]::WriteLine('TROPO-INTERRUPT-STAGE:'+$Stage)
+function Stage-Pause([string]$Stage,[string]$Slot) {
+    if ($InterruptStage -eq $Stage -and $InterruptSlot -eq $Slot) {
+        [Console]::WriteLine('TROPO-INTERRUPT-STAGE:'+$Slot+':'+$Stage)
         [Console]::Out.Flush()
         Start-Sleep -Seconds 30
         throw 'Probe failed to interrupt the requested stage.'
@@ -387,9 +419,9 @@ function Seed-Case($J) {
         $record=[ordered]@{slot=$slot;path=$root;runId=$markerValue;createdTicks=$null}
         $J.rootRecords += $record
         Save-Journal $J $false
-        Stage-Pause intent
+        Stage-Pause intent $slot
         $null=New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
-        Stage-Pause folder
+        Stage-Pause folder $slot
         $record.createdTicks=(Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks
         Save-Journal $J $false
         # Stage the marker outside the fixture directory: until the atomic rename
@@ -398,7 +430,7 @@ function Seed-Case($J) {
         $f=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try { $bytes=$utf8.GetBytes($markerValue); $f.Write($bytes,0,$bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
         [IO.File]::Move($tmp,(Path-In $slot $marker))
-        Stage-Pause marker
+        Stage-Pause marker $slot
     }
     if ($selected.category -eq 'settings') {
         Write-Text 'docs' 'контроль.txt' 'Контроль.'
@@ -552,12 +584,13 @@ try {
         'Prepare' {
             # No concurrent or unfinished run, including a hard stop during Prepare.
             foreach ($record in @(Get-ChildItem -LiteralPath $journalDir -Filter '*.json' -File -Force)) {
-                $null = Assert-PlainPath $record.FullName
-                if ((Get-Content -LiteralPath $record.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).state -ne 'restored') { throw 'Restore the outstanding run first.' }
+                if ($record.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Unexpected link in journal directory.'}
+                if ($record.Name -cmatch '^([0-9a-f]{32})[.]g[0-9]{6}[.]json$' -and -not [IO.File]::Exists((Join-Path $journalDir ($Matches[1]+'.json')))) {throw 'Generation without journal anchor; use checkpoint.'}
+                if ($record.Name -cmatch '^[0-9a-f]{32}[.]json$' -and (Journal-Latest $record.FullName).state -ne 'restored') { throw 'Restore the outstanding run first.' }
             }
             if (Test-Path -LiteralPath $journalPath) { throw 'Use a fresh RunId for every attempt.' }
             foreach ($root in $roots.Values) { if (Test-Path -LiteralPath $root) { throw 'A fixture path already exists; choose a fresh RunId.' } }
-            $j = [ordered]@{version=4;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@()}
+            $j = [ordered]@{version=5;generation=0;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@()}
             if ($Case -eq 2) {
                 $protected = @($j.original | Where-Object name -eq 'ShowSuperHidden')[0]
                 if ($protected.exists -and $protected.value -ne 0) { throw 'Case 2 requires protected system files hidden before Prepare; use the standard VM baseline.' }
