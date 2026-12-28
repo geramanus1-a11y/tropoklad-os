@@ -166,7 +166,7 @@ function Traps-After([int]$Case,[guid]$Id) {
                     [IO.File]::WriteAllBytes($p,$bytes); Positive $Case $Id 'invalid zip'
                 }
                 Set-Text $p 'not a zip'
-                $r=Exam-Call Check $Case $Id; Require ($null -eq $r.done -and $r.status -ceq 'not-measured' -and $null -ne $r.measurementError -and $r.measurementError.reader -ceq 'zip-decode' -and $r.measurementError.types -contains 'System.IO.InvalidDataException') 'case 8 corrupt zip not measured'
+                $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false -and $r.status -ceq 'observed' -and $null -ne $r.measurementError -and $r.measurementError.reader -ceq 'zip-decode' -and $r.measurementError.types -contains 'System.IO.InvalidDataException') 'case 8 corrupt zip is observed wrong output'
             } finally { [IO.File]::WriteAllBytes($p,$bytes) }
             Positive $Case $Id 'wrong output'
             $held=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
@@ -215,7 +215,12 @@ function Traps-After([int]$Case,[guid]$Id) {
                 $bad=[byte[]]$bytes.Clone(); [Array]::Clear($bad,14,4)
                 [IO.File]::WriteAllBytes($p,$bad)
                 $r=Exam-Call Check $Case $Id
-                Require ($null -eq $r.done -and $r.status -ceq 'not-measured' -and $null -ne $r.measurementError -and $r.measurementError.reader -ceq 'bmp-decode') 'case 10 decoder failure not measured'
+                $classified=$false
+                if ($null -ne $r.measurementError -and $r.measurementError.reader -ceq 'bmp-decode') {
+                    if ($r.measurementError.types -contains 'System.ArgumentException') { $classified=($r.done -eq $false -and $r.status -ceq 'observed') }
+                    elseif ($r.measurementError.types -contains 'System.OutOfMemoryException') { $classified=($null -eq $r.done -and $r.status -ceq 'not-measured') }
+                }
+                Require $classified 'case 10 bad BMP: ArgumentException observed false, ambiguous OOM not measured'
             } finally {[IO.File]::WriteAllBytes($p,$bytes)}
             Positive $Case $Id 'wrong extracted bytes'
             $srcBytes=[IO.File]::ReadAllBytes($source)

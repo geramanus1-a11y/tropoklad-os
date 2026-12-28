@@ -284,10 +284,11 @@ function New-FixtureZip {
     } finally { $f.Dispose() }
 }
 $script:measurementError=$null
-function Measurement-Failure([string]$Reader,$Record) {
+function Measurement-Failure([string]$Reader,$Record,[bool]$InvalidOutput=$false) {
     $types=@();$ex=$Record.Exception
     while ($null -ne $ex) { $types+=$ex.GetType().FullName; $ex=$ex.InnerException }
     $script:measurementError=[ordered]@{reader=$Reader;types=$types;line=$Record.InvocationInfo.ScriptLineNumber}
+    if ($InvalidOutput) { return $false }
     return $null
 }
 
@@ -311,7 +312,7 @@ function Zip-Is {
             }
             return $true
         } finally { $z.Dispose() }
-    } catch [IO.InvalidDataException] { return (Measurement-Failure 'zip-decode' $_) }
+    } catch [IO.InvalidDataException] { return (Measurement-Failure 'zip-decode' $_ $true) }
 }
 function Fixture-Color([int]$X,[int]$Y) {
     [Drawing.Color]::FromArgb(20+13*$X,40+11*$Y,60+($X+$Y)*9)
@@ -333,12 +334,13 @@ function Image-Is {
     $bytes = [IO.File]::ReadAllBytes($p)
     if ($bytes[0] -ne 66 -or $bytes[1] -ne 77 -or [BitConverter]::ToInt32($bytes,18) -ne 8 -or [Math]::Abs([long][BitConverter]::ToInt32($bytes,22)) -ne 8) { return $false }
     Add-Type -AssemblyName System.Drawing
-    # GDI+ documents ArgumentException and OutOfMemoryException for invalid image
-    # data. Ambiguous decoder failures never become a user's wrong answer.
+    # GDI+ ArgumentException on the submitted bytes means invalid output.
+    # OutOfMemoryException also occurs on invalid data but is ambiguous.
     $stream=[IO.MemoryStream]::new($bytes,$false)
     try {
         try { $bmp = [Drawing.Bitmap]::new($stream) }
-        catch [ArgumentException],[OutOfMemoryException] { return (Measurement-Failure 'bmp-decode' $_) }
+        catch [ArgumentException] { return (Measurement-Failure 'bmp-decode' $_ $true) }
+        catch [OutOfMemoryException] { return (Measurement-Failure 'bmp-decode' $_) }
         try {
             if ($bmp.Width -ne 8 -or $bmp.Height -ne 8 -or $bmp.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Bmp.Guid) { return $false }
             for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { if ($bmp.GetPixel($x,$y).ToArgb() -ne (Fixture-Color $x $y).ToArgb()) { return $false } } }
@@ -635,7 +637,7 @@ try {
             $observation = if ($null -eq $done -and $selected.category -eq 'settings') {'нужен осмотр Проводника'} else {$null}
             $delta = ([DateTimeOffset]::UtcNow.UtcTicks - [long]$j.preparedAtTicks) / [double][TimeSpan]::TicksPerSecond
             $since = if ($delta -ge 0) { [Math]::Round($delta,3) } else { $null }
-            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($null -ne $script:measurementError) {'not-measured'} elseif ($null -ne $observation) {'needs-observation'} else {'observed'};done=$done;clean=($extra.Count -eq 0);measurementError=$script:measurementError;observation=$observation;explorerObserved=if ($selected.category -eq 'settings') {$ExplorerObserved} else {$null};sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');status=if ($null -eq $done -and $null -ne $script:measurementError) {'not-measured'} elseif ($null -ne $observation) {'needs-observation'} else {'observed'};done=$done;clean=($extra.Count -eq 0);measurementError=$script:measurementError;observation=$observation;explorerObserved=if ($selected.category -eq 'settings') {$ExplorerObserved} else {$null};sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
         }
         'Restore' { Write-Result (Restore-Run (Load-Journal)) }
     }
