@@ -41,7 +41,7 @@ package = "fastfetch"
 |---|---|
 | `install_package` | `package`, имя пакета из официальных репозиториев Arch |
 | `enable_unit` | `unit`, служба или таймер systemd |
-| `write_config` | `path` в `/etc` и `content` целиком, по желанию `unit`, чтобы перезапустить |
+| `write_config` | `path` и `content` целиком, по желанию `unit`, чтобы перезапустить. Только места из списка `SETTINGS` в [`actions.py`](src/tropo/actions.py): там же перечислены строки, которые проходят |
 
 Возьмём, если:
 

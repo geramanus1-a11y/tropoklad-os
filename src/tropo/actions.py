@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -18,9 +19,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import codex, fetch, games, pacnew, programs, selfupdate, snap, upgrade
-from .base import LIB, Done, Refused, TropoError, sh, write_atomic
-from .health import failed_units
+from . import codex, fetch, games, pacnew, programs, selfupdate, session, snap, upgrade
+from .base import DIAGNOSTIC_LIMIT, LIB, Done, Refused, TropoError, Unclear, diagnostic_output, sh, write_atomic
+from .health import failed_units, has_route
 
 Args = dict[str, str]
 LIMIT = 4000
@@ -31,6 +32,7 @@ BASES = Path("/var/lib/pacman")
 class Result:
     ok: bool
     out: str
+    later: bool = False                        # записано, но подействует только после перезагрузки
 
 
 @dataclass(frozen=True)
@@ -61,8 +63,8 @@ UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.\\@-]{0,120}\.(service|socket|timer|
 MASKED = re.compile(r"Unit (?:\S*/)?([^\s/]+) is masked")
 PACKAGE = programs.PACKAGE
 
-# Без этих служб человек теряет вход, сеть или сам откат. Их не останавливаем и не выключаем.
-KEEP_UNITS = ("dbus", "systemd-", "plasmalogin", "sddm", "getty", "tropo", "snapper", "grub-btrfsd", "user@")
+# Без этих служб человек теряет сеть или сам откат. Их не останавливаем и не выключаем. Службы сеанса перечислены в session.
+KEEP_UNITS = ("systemd-", "tropo", "snapper", "grub-btrfsd")
 KEEP_PACKAGES = {
     "base", "linux", "linux-firmware", "systemd", "glibc", "pacman", "bash", "sudo", "grub", "btrfs-progs",
     "snapper", "snap-pac", "grub-btrfs", "mkinitcpio", "networkmanager", "python", "tropoklad", "filesystem",
@@ -74,8 +76,107 @@ CLOSED = re.compile(
     r"^/etc/(shadow|gshadow|passwd|group|subuid|subgid|sudoers|sudo\.conf|doas|pam\.d|security|ssh|ssl|"
     r"ca-certificates|crypttab|fstab|tropo|pacman\.d/gnupg|NetworkManager/system-connections|"
     r"wireguard|openvpn|polkit-1|default/grub|mkinitcpio|profile|ld\.so|cron|snapper|iwd|"
-    r"systemd/system/tropo|systemd/system\.control|environment|bash|zsh|fish|xdg/autostart)|"
+    r"systemd/system/tropo|systemd/system\.control|environment|bash|zsh|fish|xdg/autostart|"
+    # Вход: окно входа, учётные записи и то, что запускается вместе с сеансом.
+    r"plasmalogin|sddm|lightdm|gdm|greetd|login|nologin|securetty|shells|userdb|default/useradd|skel|pam\.conf|sudo[-_]|"
+    r"xprofile|csh|X11/(xinit|Xsession)|xdg/(plasma-workspace|Xwayland-session|kscreenlocker)|"
+    # Загрузка: меню, ядро и его образ, диски, прошивка.
+    r"grub|kernel/|loader|dracut|booster|initcpio|depmod|cryptsetup-keys|credstore|veritytab|integritytab|repart|lvm|mdadm|"
+    r"machine-id|fwupd|pki|"
+    # Пароли сетей и снимки вокруг pacman.
+    r"ppp|wpa_supplicant|snap-pac|conf\.d/snapper)|"
     r"(secret|password|token|credential|private|\.key$|\.pem$|\.psk$)", re.IGNORECASE)
+
+# Писать можно только сюда, и только знакомые строки: справа перечислены все, что проходят. Строка попадает в список, когда по
+# man и исходнику видно, что это настройка: не запускает программу, не раздаёт права, не пишет в чужой файл и не выключает
+# системный журнал. Остальное в /etc можно прочитать и вернуть из снимка, а новое пишет Codex или человек.
+OTHERS = "Попроси об этом Codex или поправь файл своими руками"
+CONF = r"[\w@.+-]+\.conf"
+# Разделы настроек звука. Рядом с ними бывает context.exec, он запускает программу.
+SOUND = re.compile(r"(context|stream|monitor\.(alsa|bluez))\.properties|(stream|pulse|node|device|monitor\.(alsa|bluez))\.rules|"
+                   r"wireplumber\.settings")
+# Имена внутри разделов. Здесь нет путей, библиотек и api.alsa.path: по нему ALSA пишет звук в любой названный файл.
+SOUND_KEY = re.compile(
+    r"matches|actions|update-props|quirks|"
+    r"default\.clock\.(rate|allowed-rates|quantum|(min|max)-quantum|quantum-(limit|floor))|"
+    r"audio\.(rate|channels|format|position|layout|allowed-rates)|"
+    r"node\.(name|nick|description|latency|disabled|rate|(lock|force)-(quantum|rate)|(pause|suspend)-on-idle)|"
+    r"device\.(name|nick|description|profile|disabled)|priority\.(driver|session)|session\.suspend-timeout-seconds|"
+    r"stream\.dont-remix|latency\.internal\.(rate|ns)|(api\.)?alsa\.use-(acp|ucm)|"
+    r"api\.alsa\.(period-(size|num)|headroom|start-delay|disable-(mmap|batch|tsched|mixer-path)|soft-mixer|ignore-dB|use-chmap|"
+    r"multi-rate)|resample\.(quality|disable)|dither\.(noise|method)|monitor\.channel-volumes|"
+    r"channelmix\.(disable|max-volume|normalize|lock-volumes|mix-lfe|upmix|upmix-method|(lfe|fc)-cutoff|rear-delay|stereo-widen|"
+    r"hilbert-taps)|"
+    r"bluez5\.(roles|codecs|default\.(rate|channels)|hfphsp-backend|enable-(sbc-xq|msbc|hw-volume)|hw-volume|auto-connect|"
+    r"a2dp\.(ldac\.quality|aac\.bitratemode)|dummy-avrcp-player)|"
+    r"pulse\.((min|default)\.(req|frag)|default\.tlength|min\.quantum|idle\.timeout)|"
+    r"bluetooth\.(use-persistent-storage|autoswitch-(to-headset-profile|(switch|restore)-timeout)|profile-preference)|"
+    r"device\.(restore-(profile|routes)|routes\.(default-(sink|source)-volume|mute-on-(alsa|bluetooth)-playback-removed))|"
+    r"linking\.(allow-moving-streams|follow-default-target|pause-playback)|node\.(restore-default-targets|features\.audio\.mono|"
+    r"stream\.(restore-(props|target)|default-(playback|capture)-volume))")
+WORD = r"[\w.,:@+-]*"
+SLEEP = r"suspend|hibernate|hybrid-sleep|suspend-then-hibernate|sleep"
+
+
+def _keys(section: str, keys: str) -> str:
+    return rf"\[{section}\]|({keys})[ \t]*=[^\\]*"
+
+
+SETTINGS: dict[str, str | re.Pattern[str]] = {
+    # ForwardTo* и TTYPath уводят журнал в другое место, Storage=none, MaxLevel* и RateLimit* его глушат.
+    rf"systemd/journald\.conf(\.d/{CONF})?": _keys("Journal",
+        r"(System|Runtime)(MaxUse|KeepFree|MaxFileSize|MaxFiles)|MaxFileSec|MaxRetentionSec|SyncIntervalSec|Compress|"
+        r"Storage(?=[ \t]*=[ \t]*(auto|persistent|volatile)$)"),
+    # factory-reset стирает систему, kexec грузит другое ядро мимо меню. Остальные ключи закрывают вход и завершают сеансы.
+    rf"systemd/logind\.conf(\.d/{CONF})?": _keys("Login",
+        r"(Handle((Power|Reboot|Suspend|Hibernate)Key(LongPress)?|LidSwitch(ExternalPower|Docked)?)"
+        rf"(?=[ \t]*=[ \t]*(ignore|lock|poweroff|reboot|halt|{SLEEP})$))|IdleAction(?=[ \t]*=[ \t]*(ignore|lock|{SLEEP})$)|"
+        r"(Power|Reboot|Suspend|Hibernate)KeyIgnoreInhibited|LidSwitchIgnoreInhibited|IdleActionSec|InhibitDelayMaxSec|"
+        r"HoldoffTimeoutSec|SleepOperation"),
+    rf"systemd/sleep\.conf(\.d/{CONF})?": _keys("Sleep",
+        r"Allow(Suspend|Hibernation|HybridSleep|SuspendThenHibernate)|SuspendState|HibernateMode|MemorySleepMode|"
+        r"HibernateDelaySec|HibernateOnACPower|SuspendEstimationSec"),
+    # DNSStubListenerExtra открыл бы наш DNS соседям по сети.
+    rf"systemd/resolved\.conf(\.d/{CONF})?": _keys("Resolve",
+        r"DNS|FallbackDNS|Domains|DNSSEC|DNSOverTLS|LLMNR|MulticastDNS|Cache|DNSStubListener|ResolveUnicastSingleLabel"),
+    rf"systemd/timesyncd\.conf(\.d/{CONF})?": _keys("Time",
+        r"NTP|FallbackNTP|RootDistanceMaxSec|PollInterval(Min|Max)Sec|ConnectionRetrySec"),
+    # С пределом 0% служба закрывала бы программы человека без остановки.
+    rf"systemd/oomd\.conf(\.d/{CONF})?": _keys("OOM",
+        r"(SwapUsedLimit|DefaultMemoryPressureLimit)(?=[ \t]*=[ \t]*([1-9]\d|100)%$)|DefaultMemoryPressureDurationSec"),
+    # Рядом бывает «set!имя = программа».
+    rf"systemd/zram-generator\.conf(\.d/{CONF})?":
+        r"\[zram\d+\]|(zram-size|zram-resident-limit|host-memory-limit|compression-algorithm|swap-priority|options)[ \t]*=[^\\]*",
+    # Ядро само запускает то, что записано в kernel.core_pattern и его соседях, а route_localnet пускает соседей по сети
+    # к службам, которые слушают только 127.0.0.1.
+    rf"sysctl\.d/{CONF}":
+        r"-?(vm[./](swappiness|max_map_count|vfs_cache_pressure|dirty_\w+|page-cluster|watermark_\w+)|"
+        r"fs[./]inotify[./]\w+|kernel[./](printk|nmi_watchdog|split_lock_mitigate)|"
+        r"net[./]core[./](default_qdisc|somaxconn|netdev_\w+|[rw]mem_\w+)|"
+        r"net[./]ipv[46][./](tcp_\w+|icmp_\w+|ip_forward|ip_default_ttl|"
+        r"conf[./](\*|[\w-]+)[./](rp_filter|forwarding|disable_ipv6|accept_ra|use_tempaddr)))[ \t]*=.*",
+    # install и remove выполняют команду, usermode_helper тоже. Ядру всё равно, дефис в нём или подчёркивание.
+    rf"modprobe\.d/{CONF}": r"blacklist[ \t]+[\w-]+|alias[ \t]+[^\s\\/]+[ \t]+[\w-]+|"
+                            r"options[ \t]+[\w-]+[ \t](?!.*usermode[-_]helper)[^\\/]*",
+    # auth-polkit раздаёт права, path и plugins уводят к чужим файлам.
+    rf"NetworkManager/(NetworkManager\.conf|conf\.d/{CONF})":
+        r"\[[^\]]+\]|(dns|dhcp|rc-manager|systemd-resolved|no-auto-default|ignore-carrier|managed|unmanaged-devices|match-device|"
+        r"stop-match|enabled|uri|interval|servers|level|domains|"
+        r"(connection|ethernet|wifi|wifi-sec|ipv4|ipv6)\.[\w.-]+)[ \t]*[+-]?=.*",
+    # JustWorksRepairing и соседние пускают чужие устройства без спроса.
+    r"bluetooth/main\.conf":
+        r"\[\w+\]|(Name|Class|DiscoverableTimeout|ControllerMode|MultiProfile|FastConnectable|Privacy|Experimental|"
+        r"KernelExperimental|ReconnectAttempts|ReconnectIntervals|AutoEnable|ResumeDelay)[ \t]*=.*",
+    rf"pipewire/(client|pipewire|pipewire-pulse)\.conf\.d/{CONF}": SOUND,
+    rf"wireplumber/wireplumber\.conf\.d/{CONF}": SOUND,
+    # Эти два файла оболочка выполняет целиком, поэтому и PATH=… здесь уже команда.
+    r"locale\.conf": rf"(LANG|LANGUAGE|LC_[A-Z]+)=({WORD}|\"{WORD}\"|'{WORD}')",
+    r"vconsole\.conf": rf"(KEYMAP|KEYMAP_TOGGLE|FONT|FONT_MAP|FONT_UNIMAP|XKB[A-Z]+)=({WORD}|\"{WORD}\"|'{WORD}')",
+    r"pacman\.d/mirrorlist": r"(Cache)?Server[ \t]*=[ \t]*https?://[\w.$/:~%+-]+",      # рядом бывает [options] с XferCommand
+    # Ключ -N запускает программу, когда кончилась память.
+    r"default/earlyoom": r"""EARLYOOM_ARGS="([ \t]*(-[gnp]|-[mMsSr] ?[\d.,]+|--(avoid|prefer|ignore) '[^'"`\\]*'|"""
+                         r"""--sort-by-rss|--ignore-root-user|--dryrun)(?=[ \t"]))*[ \t]*\"""",
+}
 
 
 def _unit(a: Args) -> str:
@@ -89,14 +190,25 @@ def _unit(a: Args) -> str:
 
 def check_unit(a: Args) -> Args:
     u = _unit(a)
-    if sh("systemctl", "cat", u).code != 0:
-        raise Refused(f"службы {u} нет в системе")
+    try:
+        code = sh("systemctl", "cat", u, timeout=10).code
+    except OSError:
+        code = 127
+    if code:
+        raise Refused(f"службы {u} нет в системе" if code == 1 else f"не удалось проверить службу {u}")
     return {"unit": u}
+
+
+def check_restart(a: Args) -> Args:
+    out = check_unit(a)
+    if not session.verb(out["unit"]):
+        raise Refused(session.refusal(out["unit"], session.closes(out["unit"])))
+    return out
 
 
 def check_unit_stop(a: Args) -> Args:
     out = check_unit(a)
-    if out["unit"].startswith(KEEP_UNITS):
+    if any(name.startswith(KEEP_UNITS) for name in session.names(out["unit"])) or session.closes(out["unit"]):
         raise Refused(f"{out['unit']} выключать нельзя: без неё пропадёт вход или откат")
     return out
 
@@ -148,15 +260,62 @@ def _with_unit(a: Args, out: Args) -> Args:
     return out
 
 
+def _strange(text: str, rule: str) -> str:
+    """Первая строка, которой нет среди известных настроек. Все знакомы: пусто."""
+    for line in text.split("\n"):
+        line = line.strip(" \t")
+        if line and not line.startswith("#") and not re.fullmatch(rule, line, re.ASCII):
+            return line
+    return ""
+
+
+SOUND_PART = re.compile(r"[ \t\n=:,]+|#.*|(?P<open>(?<![^\s=:,\[\]{}])[\[{])|(?P<shut>[\]}])|"
+                        r"(?P<word>\"[^\"\\\n]*\"|\d+/\d+(?![\w./~*+!-])|[\w.~*+!-]+)|(?P<bad>.)", re.ASCII)
+
+
+def _strange_sound(text: str) -> str:
+    """То же для звука. Там скобки в скобках, по строкам не проверить: читаем, как сам PipeWire, и сверяем каждое имя.
+    Внутри matches имена и слова любые: они только сравниваются."""
+    shut, name, free = "", "", 0               # какие скобки закрыть; имя, у которого пока нет значения; где начались matches
+    for part in SOUND_PART.finditer(text):
+        kind, found = part.lastgroup, part[0]
+        if not kind:                           # пробел или примечание
+            continue
+        free = free if len(shut) >= free else 0
+        if kind == "shut":
+            good, shut = shut[-1:] == found and not name, shut[:-1]
+        elif kind == "open":
+            good, shut = bool(name) or shut[-1:] == "]", shut + {"[": "]", "{": "}"}[found]
+            free, name = free or (len(shut) if name == "matches" else 0), ""
+        elif kind == "word" and not name and shut[-1:] != "]":
+            good, name = bool(free or (SOUND_KEY if shut else SOUND).fullmatch(found)), found
+        else:
+            good, name = kind == "word" and bool(shut) and bool(free or re.fullmatch(r"[^|/]*|\d+/\d+", found)), ""
+        if not good:
+            return text[part.start():].split("\n")[0].strip()
+    return text.strip().split("\n")[-1] if shut or name else ""
+
+
 def check_write(a: Args) -> Args:
     p = _path(a)
     if not p.startswith("/etc/"):
         raise Refused("менять можно только файлы в /etc")
+    rules = [rule for place, rule in SETTINGS.items() if re.fullmatch(f"/etc/{place}", p, re.ASCII)]
+    if not rules:
+        raise Refused(f"{p}: Тропо сам пишет только в файлы, про которые точно знает, что там обычные настройки. Этого среди них "
+                      f"нет, а через незнакомый файл можно запустить программу или раздать права. {OTHERS}")
     text = a.get("content", "")
     if not text.strip():
         raise Refused("content пустой")
     if len(text) > 64_000:
         raise Refused("content слишком большой")
+    # \r и \0 одни программы считают концом строки, другие нет: за ними строку не разглядеть.
+    if re.search(r"[\0-\x08\x0b-\x1f\x7f]", text):
+        raise Refused(f"{p}: в тексте есть невидимые знаки, с ними не понять, что в нём написано")
+    rule = rules[0]
+    if line := _strange(text, rule) if isinstance(rule, str) else _strange_sound(text):
+        raise Refused(f"{p}: строку «{line[:120]}» Тропо сам не пишет. В этот файл он пропускает только знакомые настройки: "
+                      f"другая строка может запустить программу, испортить чужой файл или раздать права. {OTHERS}")
     return _with_unit(a, {"path": p, "content": text if text.endswith("\n") else text + "\n"})
 
 
@@ -187,6 +346,8 @@ def check_command(a: Args) -> Args:
         raise Refused("command пустая")
     if PACMAN.search(c):
         raise Refused("не прерывай pacman и не трогай его замок: дождись конца, брошенное обновление закончит update_system")
+    if why := session.command(c):
+        raise Refused(why)
     return {"command": c}
 
 
@@ -338,8 +499,10 @@ def _find(a: Args) -> Result:
 
 
 def _restart(a: Args) -> Result:
+    if not (verb := session.verb(a["unit"])):
+        return Result(True, f"{a['unit']}: настройка записана. {session.WHEN}", later=True)
     sh("systemctl", "reset-failed", a["unit"])
-    r = sh("systemctl", "restart", a["unit"], timeout=120)
+    r = sh("systemctl", verb, a["unit"], timeout=120)
     if not r.ok:
         return _res(r)
     return Result(True, sh("systemctl", "is-active", a["unit"]).out.strip())
@@ -353,14 +516,22 @@ SPEAKER = "@DEFAULT_AUDIO_SINK@"
 
 
 def _speaker(*args):
-    return sh(str(LIB / "as-person"), "wpctl", *args, errors=False, timeout=15)
+    prefix = (str(LIB / "as-person"),) if os.geteuid() == 0 else ()
+    return sh(*prefix, "wpctl", *args, errors=False, timeout=3, max_bytes=DIAGNOSTIC_LIMIT)
 
 
-def volume() -> tuple[float, bool] | None:
+def volume(*, diagnose=False) -> tuple[float, bool] | None:
     """Громкость человека за компьютером и выключен ли звук. None: спросить не у кого или играть не на чем."""
     got = _speaker("get-volume", SPEAKER)
-    said = re.search(r"Volume:\s*(\d+)[.,](\d+)", got.out)              # в русском сеансе дробь через запятую
-    return (float(f"{said[1]}.{said[2]}"), "[MUTED]" in got.out) if got.ok and said else None
+    out = diagnostic_output(got, codes=(0, 3)) if diagnose else got.out.strip() if got.ok else ""
+    return parse_volume(out, diagnose=diagnose)
+
+
+def parse_volume(out: str, *, diagnose=False) -> tuple[float, bool] | None:
+    said = re.fullmatch(r"Volume:\s*(\d+[.,]\d+)(?: (\[MUTED\]))?", out)
+    if diagnose and out and not said:
+        raise Unclear
+    return (float(said[1].replace(",", ".")), bool(said[2])) if said else None
 
 
 def _sound_on(_: Args) -> Result:
@@ -391,14 +562,18 @@ def check_enable(a):
         if enable_status(unit) not in ("disabled", "masked", "masked-runtime", "enabled"):
             raise Refused(f"не нашёл {unit} в сеансе пользователя")
         return {"unit": unit}
-    return check_unit(a)
+    out = check_unit(a)
+    if unit.endswith(".target") and (held := session.closes(unit, start=True)):     # rescue.target, reboot.target
+        raise Refused(session.refusal(unit, held))
+    return out
 
 
 def _started(unit):
-    if not _runs(unit) or unit != "NetworkManager.service":
-        return _runs(unit)
+    running = _runs(unit)
+    if not running or unit != "NetworkManager.service":
+        return running
     for _ in range(20):                        # Wi-Fi и роутер отвечают не сразу
-        if sh("ip", "route", "show", "default").out.strip():
+        if has_route(sh, allow_gateway_name=True):
             return True
         time.sleep(1)
     return False
@@ -415,13 +590,18 @@ def _enable(a: Args) -> Result:
     # Замаскированную службу systemctl не включает. Маску снимаем только с тех, кого он сам назвал:
     # это служба, на которую человек согласился, и её же сокет или таймер.
     manager = _manager(a["unit"])
+    later = a["unit"] not in SESSION_AUDIO and not session.verb(a["unit"]) and not sh("systemctl", "is-active", a["unit"]).ok
     for _ in range(5):
-        done = sh(*manager, "enable", "--now", a["unit"], timeout=120)
+        done = sh(*manager, "enable", *(() if later else ("--now",)), a["unit"], timeout=120)
         masked = MASKED.search(done.out)
         if done.ok or not masked or (a["unit"] in SESSION_AUDIO and masked[1] != a["unit"]):
             break
         if not sh(*manager, "unmask", masked[1]).ok:
             break
+    if later and done.ok:
+        # Без раздела [Install] systemctl отвечает «готово», а при загрузке служба не поднимется.
+        on = enable_status(a["unit"]) == "enabled"
+        return Result(on, f"{a['unit']}: включена. {session.WHEN}" if on else f"{a['unit']} сама при загрузке не запускается", on)
     return _res(done)
 
 
@@ -527,7 +707,10 @@ def keyring() -> Result:
 
 def _pacman(*args) -> Result:
     done = sh("pacman", args[0], "--noconfirm", *args[1:], timeout=1800 if args[0] == "-S" else 7200, env=QUIET)
-    return Result(done.ok, "" if done.ok else upgrade.explain(done.out))
+    if not done.ok:
+        return Result(False, upgrade.explain(done.out))
+    boot_failed, warning = upgrade.hook_failures(done.out)
+    return Result(not boot_failed, warning)
 
 
 def _clean(_: Args) -> Result:
@@ -545,7 +728,7 @@ def _write(a: Args) -> Result:
     write_atomic(p, a["content"])
     diff = "\n".join(difflib.unified_diff(old.splitlines(), a["content"].splitlines(), "было", "стало", lineterm=""))
     r = _reload(a)
-    return Result(r.ok, f"{diff}\n{r.out}") if r else Result(True, _cut(diff) or "без изменений")
+    return Result(r.ok, f"{diff}\n{r.out}", r.later) if r else Result(True, _cut(diff) or "без изменений")
 
 
 def _restore(a: Args) -> Result:
@@ -562,7 +745,7 @@ def _restore(a: Args) -> Result:
     tmp.replace(dst)
     r = _reload(a)
     text = f"файл взят из снимка {num}"
-    return Result(r.ok, f"{text}\n{r.out}") if r else Result(True, text)
+    return Result(r.ok, f"{text}\n{r.out}", r.later) if r else Result(True, text)
 
 
 def _command(a: Args) -> Result:
@@ -593,7 +776,10 @@ def _codex(a: Args) -> Result:
 # ---------- правда ли сделано ----------
 
 def _runs(unit: str) -> bool:
-    out = sh("systemctl", "show", unit, "-p", "ActiveState,Result,Type,TriggeredBy").out
+    result = sh("systemctl", "show", unit, "-p", "ActiveState,Result,Type,TriggeredBy", errors=False)
+    if not result.ok:
+        return False
+    out = result.out
     has = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     if has.get("ActiveState") == "active":
         return True
@@ -684,10 +870,12 @@ ALL: dict[str, Action] = {x.name: x for x in (
            (), check_none, _network, "сеть"),
     Action("find_package", "search the Arch repositories", ("query",), check_query, _find, "есть ли пакет {query}"),
 
-    Action("restart_unit", "restart a service", ("unit",), check_unit, _restart,
+    Action("restart_unit", "restart a service. systemd-logind is only told to reread its settings; what would close the "
+           "person's session (login screen, dbus, user@, getty) is refused", ("unit",), check_restart, _restart,
            "перезапустить {unit}", change=True, auto=True),
     Action("restore_file", "put back the previous version of a config file from a snapshot, "
-           "then restart unit if given; best fix when a config was broken", ("path", "unit"),
+           "then restart unit if given; best fix when a config was broken: give BOTH the exact file path and its unit; "
+           "omit unit only to restore the file alone", ("path", "unit"),
            check_restore, _restore, "вернуть прежний {path} из снимка", change=True, auto=True),
     Action("install_package", "install a package from the Arch repositories", ("package",),
            check_repo_package, _install, "установить {package}", change=True, auto=True),
@@ -696,7 +884,8 @@ ALL: dict[str, Action] = {x.name: x for x in (
     Action("clean_package_cache", "delete old downloaded packages to free space", (), check_none, _clean,
            "удалить старые скачанные пакеты", change=True, auto=True),
 
-    Action("enable_unit", "start a service now and at every boot, also when it is masked", ("unit",), check_enable, _enable,
+    Action("enable_unit", "start a service now and at every boot, also when it is masked; use the exact unit from diagnostics "
+           "(for PipeWire PulseAudio compatibility use pipewire-pulse.socket)", ("unit",), check_enable, _enable,
            "включить {unit}", change=True),
     Action("network_by_itself", "let one saved connection come up by itself at every boot; take net from network", ("net",),
            check_net, _connect_itself, "подключать эту сеть самой при включении", change=True),
@@ -713,7 +902,10 @@ ALL: dict[str, Action] = {x.name: x for x in (
            "обновить Тропо", change=True, menu=False),
     Action("update_system", "full system update", (), check_none, _update,
            "обновить всю систему", change=True),
-    Action("write_config", "write the whole text of one file in /etc, then restart unit if given",
+    Action("write_config", "write the whole text of one file with ordinary settings, then restart unit if given. Works only in "
+           "/etc/systemd/{journald,logind,oomd,resolved,sleep,timesyncd,zram-generator}.conf.d, /etc/sysctl.d, /etc/modprobe.d, "
+           "/etc/NetworkManager/conf.d, /etc/pipewire/*.conf.d, /etc/wireplumber/wireplumber.conf.d, /etc/bluetooth/main.conf, "
+           "/etc/locale.conf, /etc/vconsole.conf, /etc/pacman.d/mirrorlist, and only with well-known keys",
            ("path", "content", "unit"), check_write, _write, "записать {path}", change=True),
     Action("run_command", "any shell command, only when nothing above fits", ("command",),
            check_command, _command, "выполнить: {command}", change=True),
@@ -747,6 +939,8 @@ def describe(name: str, args: Args, *, tech: bool = True) -> str:
     if not act.say:
         return name
     values = {k: args.get(k, "") for k in act.params}
+    if name == "restart_unit" and values["unit"].removesuffix(".service") == "systemd-logind":
+        return f"перечитать настройки {session.LOGIND}"
     if known := service(str(values.get("unit", ""))):
         word = "службы" if name == "unit_log" else "службу"         # журнал службы, но включить службу
         values["unit"] = f"{word} {known}" + (f" ({values['unit']})" if tech else "")

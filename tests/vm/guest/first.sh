@@ -37,21 +37,22 @@ ok "отмена, пока приходит лента" tropo undo
 sh_ok "находка осталась, остальное вернулось" '[[ -e /var/lib/tropo-finds/proba && ! -e /etc/tropo-proba ]]'
 
 # Агента убили посреди изменения. Просто «отменить» возвращает недоделанное, а не то, что было до него.
-echo было > /etc/proba-a; echo было > /etc/proba-b
-ok "изменение до обрыва" apply '[["write_config", {"path": "/etc/proba-a", "content": "раз"}]]'
+a=/etc/systemd/sleep.conf.d/proba-a.conf                    # write_config пишет только в известные ему места
+mkdir -p "${a%/*}"; echo "# было" > $a; echo было > /etc/proba-b
+ok "изменение до обрыва" apply '[["write_config", {"path": "'$a'", "content": "# раз"}]]'
 no "агент убит на полпути" apply '[["run_command", {"command": "echo полдела > /etc/proba-b; sync; kill -9 $PPID"}]]'
 sh_ok "недоделанное осталось и записано" 'grep -qx полдела /etc/proba-b && tropo changes -n 1 | grep -q "не закончено"'
 ok "отмена недоделанного" tropo undo
-sh_ok "вернулось только оно" 'grep -qx было /etc/proba-b && grep -qx раз /etc/proba-a'
+sh_ok "вернулось только оно" "grep -qx было /etc/proba-b && grep -qx '# раз' $a"
 
 # Два изменения одного файла: отменить первое в обход второго нельзя, обе работы молча пропали бы.
 n=$(tropo changes -n 2 | awk '/proba-a/{print $1; exit}')
-ok "второе изменение того же файла" apply '[["write_config", {"path": "/etc/proba-a", "content": "два"}]]'
+ok "второе изменение того же файла" apply '[["write_config", {"path": "'$a'", "content": "# два"}]]'
 no "отмена первого в обход второго" tropo undo "$n"
-sh_ok "файл не тронут" 'grep -qx два /etc/proba-a'
+sh_ok "файл не тронут" "grep -qx '# два' $a"
 ok "отмена обоих разом" tropo undo --to "$((n - 1))"
-sh_ok "всё как было" 'grep -qx было /etc/proba-a'
-rm -f /etc/proba-a /etc/proba-b
+sh_ok "всё как было" "grep -qx '# было' $a"
+rm -f $a /etc/proba-b
 
 # Ключи кладовой: видны только root и не остаются в снимках, иначе откат вернул бы удалённый ключ.
 sh_ok "папка ключей закрыта" '[[ $(stat -c "%a %U" /var/lib/tropo/keys) == "700 root" ]]'
@@ -82,28 +83,30 @@ ok "отмена изменения после отключения" tropo undo
 ok "изменение отменено" test ! -e /etc/tropo-key-test
 ok "ключи не вернулись" keys_gone
 
+a=/etc/systemd/sleep.conf.d/victim.conf; echo "# good" > $a
 cat > /etc/systemd/system/victim.service <<END
 [Service]
-ExecStart=/usr/bin/sleep infinity
+ExecStart=/usr/bin/bash -c 'grep -q good $a && exec sleep infinity'
 [Install]
 WantedBy=multi-user.target
 END
 systemctl daemon-reload; systemctl enable --now victim.service
-no "поломка службы не остаётся" apply '[["write_config", {"path": "/etc/systemd/system/victim.service", "content": "[Service]\nExecStart=/usr/bin/false-no-such\n[Install]\nWantedBy=multi-user.target\n", "unit": "victim.service"}]]'
-sh_ok "файл службы вернулся" 'grep -q "sleep infinity" /etc/systemd/system/victim.service'
+no "поломка службы не остаётся" apply '[["write_config", {"path": "'$a'", "content": "# bad", "unit": "victim.service"}]]'
+sh_ok "настройка службы вернулась" "grep -qx '# good' $a"
 ok "служба снова работает" systemctl is-active victim.service
 
 # Само изменение проходит, а падает от него другая служба.
-printf '[Path]\nPathChanged=/etc/demo.conf\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/demo.path
-printf '[Service]\nType=oneshot\nExecStart=/usr/bin/grep -q good /etc/demo.conf\n' > /etc/systemd/system/demo.service
-echo good > /etc/demo.conf
+a=/etc/systemd/sleep.conf.d/demo.conf; echo "# good" > $a
+printf '[Path]\nPathChanged=%s\n[Install]\nWantedBy=multi-user.target\n' $a > /etc/systemd/system/demo.path
+printf '[Service]\nType=oneshot\nExecStart=/usr/bin/grep -q good %s\n' $a > /etc/systemd/system/demo.service
 systemctl daemon-reload; systemctl enable --now demo.path
-no "чужая служба упала от изменения" apply '[["write_config", {"path": "/etc/demo.conf", "content": "bad"}]]'
-sh_ok "и файл вернулся" 'grep -qx good /etc/demo.conf'
+no "чужая служба упала от изменения" apply '[["write_config", {"path": "'$a'", "content": "# bad"}]]'
+sh_ok "и файл вернулся" "grep -qx '# good' $a"
 sh_ok "снимки подписаны по-русски" 'tropo snapshots | grep -q "перед изменением 1: установить figlet"'
 sh_ok "журнал помнит" 'tropo changes | grep -q "упала служба demo.service"'
 
 no "запрещённое не проходит" apply '[["write_config", {"path": "/etc/sudoers.d/x", "content": "x"}]]'
+no "файл службы агент не пишет" apply '[["write_config", {"path": "/etc/systemd/system/x.service", "content": "x"}]]'
 no "и через ссылку тоже" bash -c 'ln -sf /etc/shadow /etc/innocent.conf; PYTHONPATH=/usr/lib/tropo/app python3 -c "
 from tropo.actions import ALL; ALL[\"read_config\"].check({\"path\": \"/etc/innocent.conf\"})"'
 

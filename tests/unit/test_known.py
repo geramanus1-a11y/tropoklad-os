@@ -197,6 +197,27 @@ class Known(unittest.TestCase):
                 self.log = line
                 self.assertFalse(self.known.scan()[0].steps)
 
+    def test_config_of_known_services(self):
+        """Настройки знакомых служб и сами службы по-прежнему возвращаются из снимка, а вход и загрузка нет."""
+        with patch.object(self.actions.snap, "find_file", return_value=(1, "old")):
+            for unit, path in (("cups.service", "/etc/cups/cupsd.conf"), ("bluetooth.service", "/etc/bluetooth/main.conf"),
+                               ("systemd-timesyncd.service", "/etc/systemd/timesyncd.conf"),
+                               ("alsa-restore.service", "/etc/asound.conf"),
+                               (self.known.NM, "/etc/NetworkManager/NetworkManager.conf"),
+                               ("shop.service", "/etc/systemd/system/shop.service")):
+                with self.subTest(path):
+                    self.log = f"syntax error in {path}"
+                    self.assertEqual(self.known._failed(unit).steps, (("restore_file", {"path": path, "unit": unit}),))
+            for path in ("/etc/plasmalogin.conf", "/etc/login.defs", "/etc/grub.d/40_custom"):
+                with self.subTest(path):
+                    self.log = f"syntax error in {path}"
+                    self.assertEqual(self.known._failed("shop.service").steps, ())
+
+    def test_missing_files_of_login(self):
+        self.missing = "systemd /usr/lib/systemd/system/getty@.service\nshadow /etc/login.defs"
+        problem, = self.known.scan()
+        self.assertEqual(problem.steps, (("reinstall_package", {"package": "systemd"}),))
+
     def test_cache(self):
         self.disk.free = 1e9
         self.cache = "no candidate packages found for pruning"

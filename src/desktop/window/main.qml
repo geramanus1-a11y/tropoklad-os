@@ -91,6 +91,7 @@ Kirigami.ApplicationWindow {
             goal.forceActiveFocus();
     }
 
+    property var launchArguments: Application.arguments
     onReadyChanged: hear()
     title: "Тропо"
     Component.onCompleted: {
@@ -100,7 +101,16 @@ Kirigami.ApplicationWindow {
         if (Application.arguments[Application.arguments.length - 2] === "--first")
             goal.text = "Проверь, всё ли в порядке";
         talk.join();
-        shell.connectSource(talk.helper + " said");
+        const args = launchArguments;
+        if (args[args.length - 3] === "--appstream") {
+            const pkg = args[args.length - 2];
+            if (pkg)
+                goal.text = "поставь " + pkg;
+            else
+                goal.placeholderText = "Не понял ссылку";
+        } else {
+            shell.connectSource(talk.helper + " said");
+        }
     }
     visible: false
     width: Math.min(Kirigami.Units.gridUnit * 34, Screen.width * 0.95)
@@ -450,7 +460,7 @@ Kirigami.ApplicationWindow {
                         }
                         QQC.Label {
                             Layout.fillWidth: true
-                            text: "Пока Codex работает, журналы и настройки компьютера видит этот сервис. Личных файлов и паролей он не видит."
+                            text: "Пока Codex работает, журналы и настройки компьютера видит этот сервис. Домашние папки и диски в обычных местах от него закрыты, это страховка от ошибок, а не стена."
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
                             font: Kirigami.Theme.smallFont
