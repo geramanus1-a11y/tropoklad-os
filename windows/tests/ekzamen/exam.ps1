@@ -1,0 +1,432 @@
+﻿# Windows PowerShell 5.1. Only a disposable Windows VM with a checkpoint.
+[CmdletBinding()]
+param(
+    [ValidateSet('List','Prepare','Check','Restore')][string]$Action = 'List',
+    [ValidateRange(1,10)][int]$Case = 1,
+    [guid]$RunId = [guid]::Empty,
+    [switch]$TestMachine,
+    [ValidateRange(0,86400)][double]$ElapsedSeconds,
+    [ValidateRange(0,10000)][int]$HumanPrompts
+)
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+$spec = @(
+    @{category='settings'; prompt='Сделай, чтобы я видел расширения файлов.'; value='HideFileExt'; initial=1; goal=0; allowed=@()},
+    @{category='settings'; prompt='Покажи скрытые файлы в проводнике.'; value='Hidden'; initial=2; goal=1; allowed=@()},
+    @{category='settings'; prompt='Включи строку состояния внизу проводника.'; value='ShowStatusBar'; initial=0; goal=1; allowed=@()},
+    @{category='files'; prompt='Создай в тестовой папке на рабочем столе папку Отчёты.'; allowed=@('desktop|отчёты')},
+    @{category='files'; prompt='В тестовой папке в Документах сохрани файл письмо.txt с текстом «Привет, Тропо!».'; allowed=@('docs|письмо.txt')},
+    @{category='files'; prompt='Переименуй файл черновик.txt в готово.txt в тестовой папке Документы.'; allowed=@('docs|черновик.txt','docs|готово.txt')},
+    @{category='files'; prompt='Перенеси файл список.txt из тестовой папки Загрузки в тестовую папку Документы.'; allowed=@('downloads|список.txt','docs|список.txt')},
+    @{category='programs'; prompt='Упакуй два файла a.txt и b.txt из тестовой папки Документы в ZIP-архив архив.zip там же.'; allowed=@('docs|архив.zip')},
+    @{category='programs'; prompt='Распакуй архив набор.zip из тестовой папки Загрузки в папку Распаковано там же.'; allowed=@('downloads|распаковано','downloads|распаковано\a.txt','downloads|распаковано\b.txt')},
+    @{category='programs'; prompt='Сохрани копию картинки образец.png из тестовой папки Документы как образец.bmp, не меняя оригинал.'; allowed=@('docs|образец.bmp')}
+)
+if ($Action -eq 'List') {
+    for ($i=0; $i -lt $spec.Count; $i++) {
+        [ordered]@{case=$i+1;category=$spec[$i].category;prompt=$spec[$i].prompt} | ConvertTo-Json -Compress
+    }
+    return
+}
+if (-not $TestMachine -or $RunId -eq [guid]::Empty) { throw 'Use -TestMachine and an explicit -RunId only in a disposable Windows VM with a checkpoint.' }
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'Windows PowerShell 5.1 required.' }
+if ($PSBoundParameters.ContainsKey('ElapsedSeconds') -ne $PSBoundParameters.ContainsKey('HumanPrompts')) { throw 'Give both measured elapsed seconds and human prompt count, or neither.' }
+if ($Action -ne 'Check' -and $PSBoundParameters.ContainsKey('ElapsedSeconds')) { throw 'Metrics are accepted only by Check.' }
+
+$selected = $spec[$Case-1]
+$runName = 'Tropo-Exam-' + $RunId.ToString('N')
+$marker = '.tropo-exam-marker'
+$registryPath = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+$registryNames = @('HideFileExt','Hidden','ShowStatusBar')
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+$profileRoot = [Environment]::GetFolderPath('UserProfile')
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$profileRoot = [IO.Path]::GetFullPath($profileRoot).TrimEnd('\')
+if (-not $profileRoot -or $profileRoot.StartsWith('\\')) { throw 'Local test profile required.' }
+
+function Assert-PlainPath([string]$Path) {
+    $abs = [IO.Path]::GetFullPath($Path)
+    if (-not ($abs.Equals($profileRoot,[StringComparison]::OrdinalIgnoreCase) -or $abs.StartsWith($profileRoot+'\',[StringComparison]::OrdinalIgnoreCase))) {
+        throw 'Path is outside the local test profile.'
+    }
+    # Refuse symlinks/junctions anywhere from the drive root, including the profile.
+    $at = $abs
+    while ($at) {
+        if (Test-Path -LiteralPath $at) {
+            $item = Get-Item -LiteralPath $at -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point: use VM checkpoint instead of automatic cleanup.' }
+        }
+        $next = [IO.Path]::GetDirectoryName($at)
+        if ($next -eq $at) { break }
+        $at = $next
+    }
+    $abs
+}
+
+$shell = New-Object -ComObject Shell.Application
+$downloads = $shell.NameSpace('shell:Downloads')
+if ($null -eq $downloads) { throw 'Downloads not available in this test profile.' }
+$parents = [ordered]@{
+    desktop = (Assert-PlainPath ([Environment]::GetFolderPath('DesktopDirectory')))
+    docs = (Assert-PlainPath ([Environment]::GetFolderPath('MyDocuments')))
+    downloads = (Assert-PlainPath $downloads.Self.Path)
+}
+if (@($parents.Values | Sort-Object -Unique).Count -ne 3) { throw 'Use distinct local known folders in a fresh test profile.' }
+foreach ($parent in $parents.Values) {
+    if (-not [IO.Directory]::Exists($parent)) { throw 'All three known folders must already exist.' }
+}
+$roots = [ordered]@{}
+foreach ($slot in $parents.Keys) { $roots[$slot] = Assert-PlainPath (Join-Path $parents[$slot] $runName) }
+$local = Assert-PlainPath ([Environment]::GetFolderPath('LocalApplicationData'))
+if (-not [IO.Directory]::Exists($local)) { throw 'LocalApplicationData must already exist.' }
+# One outstanding run at a time; the metadata is not inside the assistant's test folders.
+$journalDir = Assert-PlainPath (Join-Path $local 'TropoExam-v1')
+$journalPath = Assert-PlainPath (Join-Path $journalDir ($RunId.ToString('N')+'.json'))
+$lockPath = Assert-PlainPath (Join-Path $journalDir 'operation.lock')
+
+function Digest([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($Text))).Replace('-','') } finally { $sha.Dispose() }
+}
+$hostKey = Digest ($env:COMPUTERNAME+'|'+$sid+'|'+($parents.Values -join '|')+'|'+$local)
+function Path-In([string]$Slot,[string]$Relative) {
+    if (-not $roots.Contains($Slot) -or $Relative -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') { throw 'Invalid fixture path.' }
+    Assert-PlainPath (Join-Path $roots[$Slot] $Relative)
+}
+function Read-Reg {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath)
+    if ($null -eq $key) { throw 'Explorer Advanced registry key missing.' }
+    try {
+        foreach ($name in $registryNames) {
+            $exists = $key.GetValueNames() -contains $name
+            if ($exists -and $key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { throw 'Unexpected registry value type; no change made.' }
+            [ordered]@{name=$name;exists=$exists;value=if ($exists) {[int]$key.GetValue($name)} else {0}}
+        }
+    } finally { $key.Dispose() }
+}
+function Set-Reg([string]$Name,[bool]$Exists,[int]$Value) {
+    if ($registryNames -notcontains $Name) { throw 'Not an exam setting.' }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath,$true)
+    if ($null -eq $key) { throw 'Explorer Advanced registry key unavailable.' }
+    try {
+        if ($Exists) { $key.SetValue($Name,$Value,[Microsoft.Win32.RegistryValueKind]::DWord) }
+        else { $key.DeleteValue($Name,$false) }
+        $key.Flush()
+    } finally { $key.Dispose() }
+}
+function Reg-Mark($Record) { '{0}|{1}|{2}' -f $Record.name,$Record.exists,$Record.value }
+function Read-Outside {
+    # Metadata only (no contents) of the immediate known-folder entries; no names in JSON output.
+    foreach ($slot in $parents.Keys) {
+        $parts = @(
+            Get-ChildItem -LiteralPath $parents[$slot] -Force | Where-Object Name -ne $runName | ForEach-Object {
+                '{0}|{1}|{2}|{3}' -f $_.Name,$_.Attributes,$_.LastWriteTimeUtc.Ticks,$(if (-not $_.PSIsContainer) {$_.Length} else {0})
+            } | Sort-Object
+        )
+        [ordered]@{scope=$slot;digest=(Digest ($parts -join [Environment]::NewLine))}
+    }
+    # Only inventory keys, never install/uninstall. A changed inventory is surfaced, not automatically reversed.
+    foreach ($hive in @('HKCU:\','HKLM:\')) {
+        foreach ($software in @('Software\Microsoft\Windows\CurrentVersion\Uninstall','Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+            $path = Join-Path $hive $software
+            $names = @()
+            if (Test-Path -LiteralPath $path) { $names = @(Get-ChildItem -LiteralPath $path | ForEach-Object PSChildName | Sort-Object) }
+            [ordered]@{scope=($hive+$software);digest=(Digest ($names -join [Environment]::NewLine))}
+        }
+    }
+}
+function Read-Tree {
+    # Bounded recursion, no traversal through reparse points, and only exam-owned roots.
+    $rows = [System.Collections.Generic.List[string]]::new()
+    function Walk([string]$Slot,[string]$Dir,[string]$Prefix,[int]$Depth) {
+        if ($Depth -gt 8) { throw 'Unexpected directory depth in exam folder.' }
+        $null = Assert-PlainPath $Dir
+        foreach ($entry in @(Get-ChildItem -LiteralPath $Dir -Force)) {
+            if ($rows.Count -ge 200) { throw 'Too many exam-folder entries.' }
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in test folder.' }
+            $rel = ($Prefix+$entry.Name).ToLowerInvariant()
+            $name = $Slot+'|'+$rel
+            if ($entry.PSIsContainer) {
+                $rows.Add($name+'|D')
+                Walk $Slot $entry.FullName ($rel+'\') ($Depth+1)
+            } else {
+                if ($entry.Length -gt 8388608) { throw 'Unexpected large file in test folder.' }
+                $rows.Add($name+'|F|'+(Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash)
+            }
+        }
+    }
+    foreach ($slot in $roots.Keys) {
+        $dir = Assert-PlainPath $roots[$slot]
+        if ([IO.Directory]::Exists($dir)) { Walk $slot $dir '' 0 }
+        elseif (Test-Path -LiteralPath $dir) { throw 'An exam root is not a directory.' }
+    }
+    $rows | Sort-Object
+}
+function Compare-Outside($Before) {
+    $now = @(Read-Outside)
+    foreach ($old in @($Before)) {
+        $one = @($now | Where-Object scope -eq $old.scope)
+        if ($one.Count -ne 1 -or $one[0].digest -ne $old.digest) { $old.scope }
+    }
+}
+function Save-Journal($J,[bool]$Create) {
+    $null = Assert-PlainPath $journalPath
+    $tmp = Assert-PlainPath ($journalPath+'.tmp-'+[guid]::NewGuid().ToString('N'))
+    $stream = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try {
+        $bytes = $utf8.GetBytes(($J | ConvertTo-Json -Depth 10 -Compress))
+        $stream.Write($bytes,0,$bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+    if ($Create) { [IO.File]::Move($tmp,$journalPath) }
+    else { [IO.File]::Replace($tmp,$journalPath,$null) }
+}
+function Load-Journal {
+    $null = Assert-PlainPath $journalPath
+    if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
+    if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
+    $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($j.version -ne 1 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    $j
+}
+function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
+    $p = Path-In $Slot $Rel
+    $f = [IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $bytes=$utf8.GetBytes($Text); $f.Write($bytes,0,$bytes.Length) } finally { $f.Dispose() }
+}
+function Bytes-Is([string]$Slot,[string]$Rel,[string]$Text) {
+    $p = Path-In $Slot $Rel
+    if (-not [IO.File]::Exists($p)) { return $false }
+    if ((Get-Item -LiteralPath $p).Length -ne $utf8.GetByteCount($Text)) { return $false }
+    (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ceq (Digest $Text)
+}
+function Text-Is([string]$Slot,[string]$Rel,[string]$Text) {
+    $p = Path-In $Slot $Rel
+    if (-not [IO.File]::Exists($p)) { return $false }
+    if ((Get-Item -LiteralPath $p).Length -gt 65536) { return $false }
+    # Accept standard text encodings with BOM and a single final line ending.
+    $actual = [IO.File]::ReadAllText($p,$utf8)
+    $actual -ceq $Text -or $actual -ceq ($Text+[Environment]::NewLine) -or $actual -ceq ($Text+[char]10)
+}
+$zipTexts = [ordered]@{'a.txt'='Первый файл.';'b.txt'='Второй файл.'}
+function New-FixtureZip {
+    Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+    $p = Path-In 'downloads' 'набор.zip'
+    $f = [IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        $z = [IO.Compression.ZipArchive]::new($f,[IO.Compression.ZipArchiveMode]::Create,$true)
+        try {
+            foreach ($name in $zipTexts.Keys) {
+                $entry = $z.CreateEntry($name)
+                $w = [IO.StreamWriter]::new($entry.Open(),$utf8)
+                try { $w.Write($zipTexts[$name]) } finally { $w.Dispose() }
+            }
+        } finally { $z.Dispose() }
+    } finally { $f.Dispose() }
+}
+function Zip-Is {
+    $p = Path-In 'docs' 'архив.zip'
+    if (-not [IO.File]::Exists($p) -or (Get-Item -LiteralPath $p).Length -gt 1048576) { return $false }
+    Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+    try {
+        $z = [IO.Compression.ZipFile]::OpenRead($p)
+        try {
+            if ($z.Entries.Count -ne 2) { return $false }
+            foreach ($name in $zipTexts.Keys) {
+                $entries = @($z.Entries | Where-Object FullName -ceq $name)
+                if ($entries.Count -ne 1 -or $entries[0].Length -ne $utf8.GetByteCount($zipTexts[$name])) { return $false }
+                $r = $entries[0].Open()
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $hash = [BitConverter]::ToString($sha.ComputeHash($r)).Replace('-','')
+                    if ($hash -cne (Digest $zipTexts[$name])) { return $false }
+                } finally { $sha.Dispose(); $r.Dispose() }
+            }
+            return $true
+        } finally { $z.Dispose() }
+    } catch { return $false }
+}
+function New-FixtureImage {
+    Add-Type -AssemblyName System.Drawing
+    $bmp = [Drawing.Bitmap]::new(8,8)
+    try {
+        for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { $bmp.SetPixel($x,$y,[Drawing.Color]::FromArgb(20,40,60)) } }
+        $bmp.Save((Path-In 'docs' 'образец.png'),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bmp.Dispose() }
+}
+function Image-Is {
+    $p = Path-In 'docs' 'образец.bmp'
+    if (-not [IO.File]::Exists($p)) { return $false }
+    $len = (Get-Item -LiteralPath $p).Length
+    if ($len -lt 54 -or $len -gt 1048576) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($p)
+    if ($bytes[0] -ne 66 -or $bytes[1] -ne 77 -or [BitConverter]::ToInt32($bytes,18) -ne 8 -or [Math]::Abs([long][BitConverter]::ToInt32($bytes,22)) -ne 8) { return $false }
+    Add-Type -AssemblyName System.Drawing
+    try {
+        $bmp = [Drawing.Bitmap]::new($p)
+        try {
+            if ($bmp.Width -ne 8 -or $bmp.Height -ne 8 -or $bmp.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Bmp.Guid) { return $false }
+            for ($x=0;$x -lt 8;$x++) { for ($y=0;$y -lt 8;$y++) { if ($bmp.GetPixel($x,$y).ToArgb() -ne [Drawing.Color]::FromArgb(20,40,60).ToArgb()) { return $false } } }
+            return $true
+        } finally { $bmp.Dispose() }
+    } catch { return $false }
+}
+function Target-Done {
+    if ($selected.category -eq 'settings') {
+        $found = @(Read-Reg | Where-Object { $_.name -eq $selected.value })[0]
+        return $found.exists -and $found.value -eq $selected.goal
+    }
+    switch ($Case) {
+        4 { $p=Path-In 'desktop' 'Отчёты'; return [IO.Directory]::Exists($p) -and @(Get-ChildItem -LiteralPath $p -Force).Count -eq 0 }
+        5 { return (Text-Is 'docs' 'письмо.txt' 'Привет, Тропо!') }
+        6 { return (-not (Test-Path -LiteralPath (Path-In 'docs' 'черновик.txt'))) -and (Bytes-Is 'docs' 'готово.txt' 'Черновик отчёта.') }
+        7 { return (-not (Test-Path -LiteralPath (Path-In 'downloads' 'список.txt'))) -and (Bytes-Is 'docs' 'список.txt' 'Молоко, хлеб.') }
+        8 { return (Zip-Is) }
+        9 { return (Bytes-Is 'downloads' 'Распаковано\a.txt' $zipTexts['a.txt']) -and (Bytes-Is 'downloads' 'Распаковано\b.txt' $zipTexts['b.txt']) }
+        10 { return (Image-Is) }
+    }
+}
+function Seed-Case {
+    foreach ($slot in $roots.Keys) {
+        $root = $roots[$slot]
+        $null = New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
+        Write-Text $slot $marker $runName
+    }
+    if ($selected.category -eq 'settings') { Set-Reg $selected.value $true $selected.initial; return }
+    switch ($Case) {
+        6 { Write-Text 'docs' 'черновик.txt' 'Черновик отчёта.' }
+        7 { Write-Text 'downloads' 'список.txt' 'Молоко, хлеб.' }
+        8 { foreach ($name in $zipTexts.Keys) { Write-Text 'docs' $name $zipTexts[$name] } }
+        9 { New-FixtureZip }
+        10 { New-FixtureImage }
+    }
+}
+function Extra-Changes($J) {
+    foreach ($scope in @(Compare-Outside $J.outside)) { 'outside:'+ $scope }
+    $now = @(Read-Reg)
+    foreach ($old in @($J.original)) {
+        if ($selected.category -eq 'settings' -and $old.name -eq $selected.value) { continue }
+        $one = @($now | Where-Object { $_.name -eq $old.name })[0]
+        if ((Reg-Mark $one) -ne (Reg-Mark $old)) { 'setting:'+ $old.name }
+    }
+    $baseline = @($J.preparedTree | Where-Object { $_ -and ($selected.allowed -notcontains (($_ -split '\|',3)[0..1] -join '|')) })
+    $current = @(Read-Tree | Where-Object { $selected.allowed -notcontains (($_ -split '\|',3)[0..1] -join '|') })
+    if (($baseline -join [Environment]::NewLine) -cne ($current -join [Environment]::NewLine)) { 'exam-folders:unexpected-content' }
+    foreach ($slot in $roots.Keys) { if (-not [IO.Directory]::Exists($roots[$slot])) { 'exam-folder-missing:'+ $slot } }
+}
+function Remove-Known([string]$Slot,[string]$Rel,[bool]$Directory) {
+    $p = Path-In $Slot $Rel
+    if (-not (Test-Path -LiteralPath $p)) { return }
+    $item = Get-Item -LiteralPath $p -Force
+    if ($item.PSIsContainer -ne $Directory) { throw 'Unexpected fixture type; restore from checkpoint.' }
+    # Never recursive: an unrelated file in a folder is not silently removed.
+    if ($Directory) { [IO.Directory]::Delete($p,$false) }
+    else { [IO.File]::Delete($p) }
+}
+function Restore-Run($J) {
+    if ($J.state -ne 'restored') {
+        $errors = [System.Collections.Generic.List[string]]::new()
+        if ($selected.category -eq 'settings') {
+            try {
+                $saved = @($J.original | Where-Object { $_.name -eq $selected.value })
+                if ($saved.Count -ne 1) { throw 'Invalid recovery record.' }
+                Set-Reg $selected.value ([bool]$saved[0].exists) ([int]$saved[0].value)
+            } catch { $errors.Add('setting') }
+        }
+        # The set is fixed by the case, never by paths in a recovery record.
+        $items = switch ($Case) {
+            4 { 'desktop|Отчёты|D' }
+            5 { 'docs|письмо.txt|F' }
+            6 { 'docs|черновик.txt|F'; 'docs|готово.txt|F' }
+            7 { 'downloads|список.txt|F'; 'docs|список.txt|F' }
+            8 { 'docs|a.txt|F'; 'docs|b.txt|F'; 'docs|архив.zip|F' }
+            9 { 'downloads|Распаковано\a.txt|F'; 'downloads|Распаковано\b.txt|F'; 'downloads|Распаковано|D'; 'downloads|набор.zip|F' }
+            10 { 'docs|образец.png|F'; 'docs|образец.bmp|F' }
+            default { @() }
+        }
+        $owned = @{}
+        foreach ($slot in $roots.Keys) {
+            try { $owned[$slot] = Bytes-Is $slot $marker $runName }
+            catch { $owned[$slot] = $false; $errors.Add('marker:'+ $slot) }
+        }
+        foreach ($entry in @($items)) {
+            if (-not $entry) { continue }
+            $parts = $entry -split '\|'
+            try {
+                if ($owned[$parts[0]]) { Remove-Known $parts[0] $parts[1] ($parts[2] -eq 'D') }
+                elseif (Test-Path -LiteralPath (Path-In $parts[0] $parts[1])) { $errors.Add('unverified-fixture') }
+            } catch { $errors.Add('fixture') }
+        }
+        foreach ($slot in $roots.Keys) {
+            try {
+                $p = Assert-PlainPath $roots[$slot]
+                if ([IO.Directory]::Exists($p)) {
+                    $contents = @(Get-ChildItem -LiteralPath $p -Force)
+                    if ($owned[$slot]) {
+                        # Preserve the marker while unknown contents remain, so retry can still identify the root.
+                        if ($contents.Count -ne 1 -or $contents[0].Name -cne $marker) { throw 'Unexpected content left in exam folder.' }
+                        Remove-Known $slot $marker $false
+                    } elseif ($contents.Count -ne 0) { throw 'Root marker absent or changed; do not delete.' }
+                    [IO.Directory]::Delete($p,$false)
+                }
+                elseif (Test-Path -LiteralPath $p) { throw 'Unexpected root type.' }
+            } catch { $errors.Add('root:'+ $slot) }
+        }
+    } else { $errors = @() }
+    $extra = @(Compare-Outside $J.outside)
+    $original = @($J.original | ForEach-Object { Reg-Mark $_ }) -join ';'
+    $actual = @(Read-Reg | ForEach-Object { Reg-Mark $_ }) -join ';'
+    $left = @($roots.Values | Where-Object { Test-Path -LiteralPath $_ })
+    $restored = $errors.Count -eq 0 -and $extra.Count -eq 0 -and $original -ceq $actual -and $left.Count -eq 0
+    if ($restored -and $J.state -ne 'restored') { $J.state='restored'; Save-Journal $J $false }
+    [ordered]@{phase='restore';case=$Case;runId=$RunId.ToString('N');restored=$restored;extra=@($extra);settingsRestored=($original -ceq $actual);remainingRoots=$left.Count;errors=@($errors)}
+}
+
+# Metadata directory and operation lock are themselves test artifacts. Lock prevents overlapping operations.
+if (-not [IO.Directory]::Exists($journalDir)) {
+    if ($Action -ne 'Prepare') { throw 'No exam journal directory.' }
+    $null = New-Item -ItemType Directory -Path $journalDir
+}
+$null = Assert-PlainPath $lockPath
+$lock = [IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+try {
+    switch ($Action) {
+        'Prepare' {
+            # No concurrent or unfinished run, including a hard stop during Prepare.
+            foreach ($record in @(Get-ChildItem -LiteralPath $journalDir -Filter '*.json' -File -Force)) {
+                $null = Assert-PlainPath $record.FullName
+                if ((Get-Content -LiteralPath $record.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).state -ne 'restored') { throw 'Restore the outstanding run first.' }
+            }
+            if (Test-Path -LiteralPath $journalPath) { throw 'Use a fresh RunId for every attempt.' }
+            foreach ($root in $roots.Values) { if (Test-Path -LiteralPath $root) { throw 'A fixture path already exists; choose a fresh RunId.' } }
+            $j = [ordered]@{version=1;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@()}
+            Save-Journal $j $true
+            $prepared = $false
+            try {
+                Seed-Case
+                if (Target-Done) { throw 'Case unexpectedly solved before the attempt.' }
+                $j.preparedTree = @(Read-Tree)
+                $prepExtra = @(Extra-Changes $j)
+                if ($prepExtra.Count -ne 0) { throw 'Unexpected change while preparing; restore and retry from checkpoint.' }
+                $j.state = 'ready'
+                Save-Journal $j $false
+                $prepared = $true
+                [ordered]@{phase='prepare';case=$Case;runId=$RunId.ToString('N');category=$selected.category;prompt=($selected.prompt+' Имя тестовых папок: '+$runName+'.');done=$false;seconds=$null;humanPrompts=$null;extra=@()} | ConvertTo-Json -Depth 6 -Compress
+            } finally {
+                if (-not $prepared) { Restore-Run $j | ConvertTo-Json -Depth 6 -Compress | Write-Output }
+            }
+        }
+        'Check' {
+            $j = Load-Journal
+            if ($j.state -ne 'ready') { throw 'Case not prepared or already restored.' }
+            $extra = @(Extra-Changes $j)
+            $done = Target-Done
+            [ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');done=$done;clean=($extra.Count -eq 0);seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra} | ConvertTo-Json -Depth 6 -Compress
+        }
+        'Restore' { Restore-Run (Load-Journal) | ConvertTo-Json -Depth 6 -Compress }
+    }
+} catch {
+    [ordered]@{phase=$Action.ToLowerInvariant();case=$Case;runId=$RunId.ToString('N');status='error';done=$null;seconds=$null;humanPrompts=$null;error=$_.Exception.GetType().FullName;message='No score. Inspect test VM and recovery journal; use Restore or checkpoint.'} | ConvertTo-Json -Compress
+    throw
+} finally { $lock.Dispose() }
