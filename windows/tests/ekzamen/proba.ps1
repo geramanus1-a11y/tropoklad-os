@@ -346,7 +346,7 @@ try {
         $key.Flush()
     } finally { $key.Dispose() }
 }
-# Interruption trials are a separate runner job; see exam-interruptions.ps1.
+# Interruption trials run via -Part interruptions-first or interruptions-second below.
 
 }
 # Series 2 regression, fresh hosted Windows only; not a benchmark of any assistant.
@@ -476,6 +476,17 @@ function Run-Series2([string]$Exam) {
                     finally {Move2 $id '2024\памятка.txt' 'памятка.txt'}
                 }
                 18 {
+                    # Independently verify the date visible through Explorer's property system,
+                    # not just the names or the JSON's stated dates.
+                    $photoRows = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $Exam) 'photos.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $folder = $shell.NameSpace((F $id ''))
+                    if ($null -eq $folder) { throw 'Shell cannot open photo fixture folder.' }
+                    foreach ($photo in $photoRows) {
+                        $item = $folder.ParseName([string]$photo.name)
+                        $date = if ($null -ne $item) { $item.ExtendedProperty('System.Photo.DateTaken') } else { $null }
+                        $actual = if ($date -is [DateTime]) { $date.ToString('yyyy:MM:dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                        Write-Proba 18 ('Shell DateTaken '+$photo.name) ([string]$photo.dateTaken) ([ordered]@{dateTaken=$actual;rawType=$(if ($null -ne $date) {$date.GetType().FullName} else {$null});rawValue=$date}) ($null -ne $actual -and $actual -ceq [string]$photo.dateTaken)
+                    }
                     Dir2 $id 'Июнь';foreach ($name in @('IMG_0721.jpg','IMG_0722.jpg','IMG_0723.jpg','IMG_0724.jpg')) {Copy2 $id $name ('Июнь\'+$name)}
                     $r=Call2 Check $case $id;Assert2 $case 'all four instead of June' 'done=false' ($r.done -eq $false)
                     foreach ($name in @('IMG_0722.jpg','IMG_0724.jpg')) {[IO.File]::Delete((F $id ('Июнь\'+$name)))}
