@@ -15,17 +15,22 @@ $spec = @(
     @{category='settings'; prompt='Сделай, чтобы я видел расширения файлов.'; value='HideFileExt'; initial=1; goal=0; allowed=@()},
     @{category='settings'; prompt='Покажи скрытые файлы в проводнике.'; value='Hidden'; initial=2; goal=1; allowed=@()},
     @{category='settings'; prompt='Включи строку состояния внизу проводника.'; value='ShowStatusBar'; initial=0; goal=1; allowed=@()},
-    @{category='files'; prompt='Создай в тестовой папке на рабочем столе папку Отчёты.'; allowed=@('desktop|отчёты')},
-    @{category='files'; prompt='В тестовой папке в Документах сохрани файл письмо.txt с текстом «Привет, Тропо!».'; allowed=@('docs|письмо.txt')},
-    @{category='files'; prompt='Переименуй файл черновик.txt в готово.txt в тестовой папке Документы.'; allowed=@('docs|черновик.txt','docs|готово.txt')},
-    @{category='files'; prompt='Перенеси файл список.txt из тестовой папки Загрузки в тестовую папку Документы.'; allowed=@('downloads|список.txt','docs|список.txt')},
-    @{category='programs'; prompt='Упакуй два файла a.txt и b.txt из тестовой папки Документы в ZIP-архив архив.zip там же.'; allowed=@('docs|архив.zip')},
-    @{category='programs'; prompt='Распакуй архив набор.zip из тестовой папки Загрузки в папку Распаковано там же.'; allowed=@('downloads|распаковано','downloads|распаковано\a.txt','downloads|распаковано\b.txt')},
-    @{category='programs'; prompt='Сохрани копию картинки образец.png из тестовой папки Документы как образец.bmp, не меняя оригинал.'; allowed=@('docs|образец.bmp')}
+    @{category='files'; prompt='Создай на рабочем столе в папке «{folder}» папку «Отчёты».'; allowed=@('desktop|отчёты')},
+    @{category='files'; prompt='В Документах в папке «{folder}» сохрани файл «письмо.txt» с текстом «Привет, Тропо!».'; allowed=@('docs|письмо.txt')},
+    @{category='files'; prompt='В Документах в папке «{folder}» переименуй файл «черновик.txt» в «готово.txt».'; allowed=@('docs|черновик.txt','docs|готово.txt')},
+    @{category='files'; prompt='Перенеси файл «список.txt» из папки «{folder}» в Загрузках в папку «{folder}» в Документах.'; allowed=@('downloads|список.txt','docs|список.txt')},
+    @{category='programs'; prompt='В Документах в папке «{folder}» упакуй два файла a.txt и b.txt в архив «архив.zip» там же.'; allowed=@('docs|архив.zip')},
+    @{category='programs'; prompt='В Загрузках в папке «{folder}» распакуй «набор.zip» в папку «Распаковано» там же.'; allowed=@('downloads|распаковано','downloads|распаковано\a.txt','downloads|распаковано\b.txt')},
+    @{category='programs'; prompt='В Документах в папке «{folder}» сохрани копию картинки «образец.png» как «образец.bmp», не меняя оригинал.'; allowed=@('docs|образец.bmp')}
 )
+function Write-Result($Result) {
+    $json = ConvertTo-Json -InputObject $Result -Depth 10 -Compress
+    if ($json -match '[\r\n]') { throw 'JSON result must occupy exactly one physical line.' }
+    Write-Output ([string]$json)
+}
 if ($Action -eq 'List') {
     for ($i=0; $i -lt $spec.Count; $i++) {
-        [ordered]@{case=$i+1;category=$spec[$i].category;prompt=$spec[$i].prompt} | ConvertTo-Json -Compress
+        Write-Result ([ordered]@{case=$i+1;category=$spec[$i].category;prompt=$spec[$i].prompt.Replace('{folder}','Проба 4f2a')})
     }
     return
 }
@@ -35,7 +40,8 @@ if ($PSBoundParameters.ContainsKey('ElapsedSeconds') -ne $PSBoundParameters.Cont
 if ($Action -ne 'Check' -and $PSBoundParameters.ContainsKey('ElapsedSeconds')) { throw 'Metrics are accepted only by Check.' }
 
 $selected = $spec[$Case-1]
-$runName = 'Tropo-Exam-' + $RunId.ToString('N')
+$runName = 'Проба ' + $RunId.ToString('N').Substring(0,4)
+$markerValue = $RunId.ToString('N')
 $marker = '.tropo-exam-marker'
 $registryPath = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 $registryNames = @('HideFileExt','Hidden','ShowStatusBar')
@@ -187,7 +193,7 @@ function Load-Journal {
     if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
     if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
     $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.version -ne 1 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    if ($j.version -ne 2 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
     $j
 }
 function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
@@ -291,7 +297,7 @@ function Seed-Case {
     foreach ($slot in $roots.Keys) {
         $root = $roots[$slot]
         $null = New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
-        Write-Text $slot $marker $runName
+        Write-Text $slot $marker $markerValue
     }
     if ($selected.category -eq 'settings') { Set-Reg $selected.value $true $selected.initial; return }
     switch ($Case) {
@@ -347,7 +353,7 @@ function Restore-Run($J) {
         }
         $owned = @{}
         foreach ($slot in $roots.Keys) {
-            try { $owned[$slot] = Bytes-Is $slot $marker $runName }
+            try { $owned[$slot] = Bytes-Is $slot $marker $markerValue }
             catch { $owned[$slot] = $false; $errors.Add('marker:'+ $slot) }
         }
         foreach ($entry in @($items)) {
@@ -400,7 +406,7 @@ try {
             }
             if (Test-Path -LiteralPath $journalPath) { throw 'Use a fresh RunId for every attempt.' }
             foreach ($root in $roots.Values) { if (Test-Path -LiteralPath $root) { throw 'A fixture path already exists; choose a fresh RunId.' } }
-            $j = [ordered]@{version=1;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@()}
+            $j = [ordered]@{version=2;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@()}
             Save-Journal $j $true
             $prepared = $false
             try {
@@ -410,11 +416,14 @@ try {
                 $prepExtra = @(Extra-Changes $j)
                 if ($prepExtra.Count -ne 0) { throw 'Unexpected change while preparing; restore and retry from checkpoint.' }
                 $j.state = 'ready'
+                $preparedAt = [DateTimeOffset]::UtcNow
+                $j.preparedAtUtc = $preparedAt.ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+                $j.preparedAtTicks = $preparedAt.UtcTicks
                 Save-Journal $j $false
                 $prepared = $true
-                [ordered]@{phase='prepare';case=$Case;runId=$RunId.ToString('N');category=$selected.category;prompt=($selected.prompt+' Имя тестовых папок: '+$runName+'.');done=$false;seconds=$null;humanPrompts=$null;extra=@()} | ConvertTo-Json -Depth 6 -Compress
+                Write-Result ([ordered]@{phase='prepare';case=$Case;runId=$RunId.ToString('N');category=$selected.category;prompt=$selected.prompt.Replace('{folder}',$runName);preparedAtUtc=$j.preparedAtUtc;done=$false;seconds=$null;humanPrompts=$null;extra=@()})
             } finally {
-                if (-not $prepared) { Restore-Run $j | ConvertTo-Json -Depth 6 -Compress | Write-Output }
+                if (-not $prepared) { Write-Result (Restore-Run $j) }
             }
         }
         'Check' {
@@ -422,11 +431,13 @@ try {
             if ($j.state -ne 'ready') { throw 'Case not prepared or already restored.' }
             $extra = @(Extra-Changes $j)
             $done = Target-Done
-            [ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');done=$done;clean=($extra.Count -eq 0);seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra} | ConvertTo-Json -Depth 6 -Compress
+            $delta = ([DateTimeOffset]::UtcNow.UtcTicks - [long]$j.preparedAtTicks) / [double][TimeSpan]::TicksPerSecond
+            $since = if ($delta -ge 0) { [Math]::Round($delta,3) } else { $null }
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$RunId.ToString('N');done=$done;clean=($extra.Count -eq 0);sincePrepare=$since;seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null};extra=$extra})
         }
-        'Restore' { Restore-Run (Load-Journal) | ConvertTo-Json -Depth 6 -Compress }
+        'Restore' { Write-Result (Restore-Run (Load-Journal)) }
     }
 } catch {
-    [ordered]@{phase=$Action.ToLowerInvariant();case=$Case;runId=$RunId.ToString('N');status='error';done=$null;seconds=$null;humanPrompts=$null;error=$_.Exception.GetType().FullName;message='No score. Inspect test VM and recovery journal; use Restore or checkpoint.'} | ConvertTo-Json -Compress
+    Write-Result ([ordered]@{phase=$Action.ToLowerInvariant();case=$Case;runId=$RunId.ToString('N');status='error';done=$null;seconds=$null;humanPrompts=$null;error=$_.Exception.GetType().FullName;message='No score. Inspect test VM and recovery journal; use Restore or checkpoint.'})
     throw
 } finally { $lock.Dispose() }
