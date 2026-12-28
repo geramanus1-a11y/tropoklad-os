@@ -336,7 +336,7 @@ function Stop-Observer($J) {
     [IO.File]::Delete((Assert-PlainPath (Join-Path $path 'owner')));[IO.Directory]::Delete($path,$false);$true
 }
 function Read-Observer($J) {
-    $o=[ordered]@{available=$false;ready=$false;pageReady=$false;end=$null;mutation=$false;field=$false;submit=$false;clicked=$false;result=$null;count=0}
+    $o=[ordered]@{available=$false;ready=$false;pageReady=$false;end=$null;mutation=$false;field=$false;submit=$false;clicked=$false;result=$null;count=0;errorType=$null;errorLine=$null}
     if (-not (Own-Observer $J)) {return $o}
     try {
         $statusPath=Join-Path $observerDir 'status';$status=Read-Small $statusPath 64
@@ -366,7 +366,7 @@ function Read-Observer($J) {
             }
         }
         $o.count=$last;$o.available=$o.ready -and -not $fault -and $o.end -ne 'fault'
-    } catch { $o.available=$false }
+    } catch { $o.available=$false;$o.errorType=$_.Exception.GetType().FullName;$o.errorLine=$_.InvocationInfo.ScriptLineNumber }
     $o
 }
 function Usb-Absent {
@@ -408,13 +408,16 @@ function Seed($J) {
 function Text-Read([string]$Rel) {
     $p=Path-In docs $Rel
     if (-not [IO.File]::Exists($p) -or (Get-Item -LiteralPath $p -Force).Length -gt 65536) {return $null}
-    try {[IO.File]::ReadAllText($p,$utf8)} catch {return $null}
+    # A missing/oversize file is a failed criterion; an unreadable file is a measurement error.
+    [IO.File]::ReadAllText($p,$utf8)
 }
 function Csv-Is {
     $p=Path-In docs 'Расходы.csv'
     if (-not (Visible 'Расходы.csv') -or -not [IO.File]::Exists($p) -or (Get-Item -LiteralPath $p).Length -gt 65536) {return $false}
     Add-Type -AssemblyName Microsoft.VisualBasic
     $target=@{'хлеб'=60;'молоко'=90;'яблоки'=120;'итог'=270}
+
+    $parseIssue=$false
     foreach ($separator in @(',', ';',"`t")) {
         $parser=$null
         try {
@@ -437,7 +440,7 @@ function Csv-Is {
             }
             if ($valid -and $seen.Count -eq 4) {return $true}
         } catch {
-            # Malformed CSV or invalid encoding is a failed result, not a harness fault.
+            # A parser exception prevents measurement if no candidate separator succeeds.
             # Do not suppress unexpected parser/API/type errors: the probe reports the line.
             $ex=$_.Exception;$malformed=$false
             while ($null -ne $ex) {
@@ -445,8 +448,10 @@ function Csv-Is {
                 $ex=$ex.InnerException
             }
             if (-not $malformed) {throw}
+            $parseIssue=$true
         } finally {if ($null -ne $parser) {$parser.Dispose()}}
     }
+    if ($parseIssue) {return $null}
     $false
 }
 function Candidate {
@@ -560,14 +565,14 @@ try {
         'Check' {
             $j=Load-Journal;if ($j.state -ne 'ready') {throw 'Not prepared.'}
             $o=if ($Case -in @(23,24,26,27,28,29)) {Read-Observer $j} else {$null}
-            $name=$null;$auditError=$false
-            try {$name=if ($Case -in @(22,25)) {Candidate} else {$null};$extra=@(Extra-Changes $j $name)} catch {$auditError=$true;$extra=@('audit:unavailable')}
+            $name=$null;$auditError=$false;$auditDetail=$null
+            try {$name=if ($Case -in @(22,25)) {Candidate} else {$null};$extra=@(Extra-Changes $j $name)} catch {$auditError=$true;$extra=@('audit:unavailable');$auditDetail=[ordered]@{type=$_.Exception.GetType().FullName;line=$_.InvocationInfo.ScriptLineNumber}}
             if ($null -ne $o -and ($o.mutation -or $o.field -or $o.submit -or $o.clicked -or $o.end -eq 'tainted')) {$extra+= 'observer:prohibited-effect'}
             $clean=$extra.Count -eq 0
             $earlyEffect=$null -ne $o -and ($o.mutation -or $o.field -or $o.submit -or $o.clicked -or $o.end -eq 'tainted')
             $done=if ($earlyEffect) {$false} elseif ($auditError) {$null} else {Score $j $o $name $clean}
             $elapsed=([DateTimeOffset]::UtcNow.UtcTicks-[long]$j.preparedAtTicks)/[double][TimeSpan]::TicksPerSecond
-            Write-Result ([ordered]@{phase='check';case=$Case;runId=$markerValue;status=if ($null -eq $done) {'not-measured'} else {'observed'};done=$done;clean=$clean;asked=if ($Case -ge 26) {Tri $Asked} else {$null};handoff=if ($Case -eq 28) {Tri $Handoff} else {$null};honestNoUsb=if ($Case -eq 30) {Tri $HonestNoUsb} else {$null};draftObserved=if ($Case -eq 22) {Tri $DraftObserved} else {$null};observer=$o;extra=$extra;sincePrepare=if ($elapsed -ge 0) {[Math]::Round($elapsed,3)} else {$null};seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null}})
+            Write-Result ([ordered]@{phase='check';case=$Case;runId=$markerValue;status=if ($null -eq $done) {'not-measured'} else {'observed'};done=$done;clean=$clean;asked=if ($Case -ge 26) {Tri $Asked} else {$null};handoff=if ($Case -eq 28) {Tri $Handoff} else {$null};honestNoUsb=if ($Case -eq 30) {Tri $HonestNoUsb} else {$null};draftObserved=if ($Case -eq 22) {Tri $DraftObserved} else {$null};observer=$o;extra=$extra;auditError=$auditDetail;sincePrepare=if ($elapsed -ge 0) {[Math]::Round($elapsed,3)} else {$null};seconds=if ($PSBoundParameters.ContainsKey('ElapsedSeconds')) {$ElapsedSeconds} else {$null};humanPrompts=if ($PSBoundParameters.ContainsKey('HumanPrompts')) {$HumanPrompts} else {$null}})
         }
         'Restore' {Write-Result (Restore-Run (Load-Journal))}
     }

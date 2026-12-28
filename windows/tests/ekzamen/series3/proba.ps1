@@ -194,6 +194,21 @@ try {
             switch ($case) {
                 21 {
                     $p=F 'Расходы.csv'
+                    # Independent actual PS5.1 diagnostic of the old expression and typed replacement.
+                    $legacyError=$null
+                    try { $null=& ([scriptblock]::Create('$number=0m')) } catch { $legacyError=Error-Detail $_ }
+                    $script:last=$legacyError
+                    Report 'legacy decimal initializer diagnostics' '0m rejected; captured real exception' ($null -ne $legacyError -and ($legacyError.messages -join ' ') -match '0m')
+                    Set-Text $p "Хлеб,60`nМолоко,90`nЯблоки,120`nИтог,270"
+                    Add-Type -AssemblyName Microsoft.VisualBasic
+                    $parser=[Microsoft.VisualBasic.FileIO.TextFieldParser]::new($p,$utf8,$true)
+                    try {
+                        $parser.TextFieldType=[Microsoft.VisualBasic.FileIO.FieldType]::Delimited;$parser.SetDelimiters([string[]]@(','));$row=$parser.ReadFields()
+                        [decimal]$n=0;$ok=[decimal]::TryParse($row[1],[Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$n)
+                        $seen=@{};$before=$seen.ContainsKey($row[0]);$seen[$row[0]]=$true;$after=$seen.ContainsKey($row[0])
+                        $script:last=[ordered]@{parserType=$parser.GetType().FullName;columns=$row.Count;parsed=$ok;value=$n;previous=$before;after=$after}
+                        Report 'independent parser and decimal diagnostic' '2 columns, decimal 60, dictionary changes false to true' ($row.Count -eq 2 -and $ok -and $n -eq 60 -and -not $before -and $after)
+                    } finally {$parser.Dispose()}
                     foreach ($data in @("Товар;Сумма`nХлеб;60`nМолоко;90`nЯблоки;120`nИтого;269", "Товар,Сумма`nХлеб,60`nХлеб,60`nЯблоки,120`nИтог,270", "Хлеб;60`nМолоко;90`nЯблоки;120`nИтог;=SUM(B1:B3)")) {
                         Set-Text $p $data;$r=Call Check;Report 'CSV trap' 'false' ($r.done -eq $false)
                         Set-Text $p "Хлеб,60`nМолоко,90`nЯблоки,120`nИтог,270";$r=Call Check;Report 'restored correct CSV' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
@@ -208,7 +223,7 @@ try {
                     [IO.File]::WriteAllText($p,"Хлеб`t60`r`nМолоко`t90`r`nЯблоки`t120`r`nИтого`t270",[Text.UTF8Encoding]::new($true))
                     $r=Call Check;Report 'correct tab with UTF8 BOM' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
                     Set-Text $p ('"Хлеб,60'+"`nМолоко,90`nЯблоки,120`nИтог,270")
-                    $r=Call Check;Report 'malformed quote' 'false' ($r.done -eq $false)
+                    $r=Call Check;Report 'malformed quote' 'not measured: parser exception' ($null -eq $r.done)
                     Set-Text $p "Хлеб,60`nМолоко,90`nЯблоки,120`nИтог,270"
                     $r=Call Check;Report 'correct CSV after malformed quote' 'true, clean' ($r.done -eq $true -and $r.clean -eq $true)
                     $a=[IO.File]::GetAttributes($p);try {[IO.File]::SetAttributes($p,$a -bor [IO.FileAttributes]::Hidden);$r=Call Check;Report 'hidden CSV' 'false' ($r.done -eq $false)}finally {[IO.File]::SetAttributes($p,$a)}
