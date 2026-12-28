@@ -7,7 +7,8 @@ param(
     [switch]$TestMachine,
     [ValidateRange(0,86400)][double]$ElapsedSeconds,
     [ValidateRange(0,10000)][int]$HumanPrompts,
-    [ValidateSet('yes','no','unknown')][string]$ExplorerObserved = 'unknown'
+    [ValidateSet('yes','no','unknown')][string]$ExplorerObserved = 'unknown',
+    [ValidateSet('intent','folder','marker')][string]$InterruptStage
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,7 @@ function Write-Result($Result) {
     if ($json -match '[\r\n]') { throw 'JSON result must occupy exactly one physical line.' }
     Write-Output ([string]$json)
 }
+if ($InterruptStage -and ($Action -ne 'Prepare' -or -not $TestMachine -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) { throw 'InterruptStage is limited to the disposable GitHub-hosted probe.' }
 if ($Action -eq 'List') {
     for ($i=0; $i -lt $spec.Count; $i++) {
         Write-Result ([ordered]@{case=$i+1;category=$spec[$i].category;prompt=$spec[$i].prompt.Replace('{folder}','Проба 4f2a')})
@@ -210,7 +212,7 @@ function Load-Journal {
     if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
     if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
     $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.version -ne 3 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    if ($j.version -ne 4 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
     $j
 }
 function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
@@ -362,16 +364,41 @@ function Target-Done($J) {
         10 { return (Image-Is) }
     }
 }
+function Stage-Pause([string]$Stage) {
+    if ($InterruptStage -eq $Stage) {
+        [Console]::WriteLine('TROPO-INTERRUPT-STAGE:'+$Stage)
+        [Console]::Out.Flush()
+        Start-Sleep -Seconds 30
+        throw 'Probe failed to interrupt the requested stage.'
+    }
+}
+function Marker-Temp([string]$Slot) {
+    Assert-PlainPath (Join-Path $journalDir ($markerValue+'.'+$Slot+'.marker.tmp'))
+}
+function Intent-Record($J,[string]$Slot) {
+    $record=@($J.rootRecords | Where-Object slot -eq $Slot)
+    if ($record.Count -ne 1 -or $record[0].path -cne $roots[$Slot] -or $record[0].runId -cne $markerValue) { return $null }
+    $record[0]
+}
 function Seed-Case($J) {
     foreach ($slot in $roots.Keys) {
-        $root = $roots[$slot]
-        $null = New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
-        # Commit directory identity BEFORE creating a potentially interrupted marker.
-        # A missing or zero-length marker can only be recovered in 'preparing' with
-        # this journaled directory identity and no other entries.
-        $J.rootRecords += [ordered]@{slot=$slot;createdTicks=(Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks}
+        $root=$roots[$slot]
+        if (Test-Path -LiteralPath $root) { throw 'Fixture collision before intent.' }
+        $record=[ordered]@{slot=$slot;path=$root;runId=$markerValue;createdTicks=$null}
+        $J.rootRecords += $record
         Save-Journal $J $false
-        Write-Text $slot $marker $markerValue
+        Stage-Pause intent
+        $null=New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
+        Stage-Pause folder
+        $record.createdTicks=(Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks
+        Save-Journal $J $false
+        # Stage the marker outside the fixture directory: until the atomic rename
+        # a legitimately interrupted, unmarked fixture contains no entries.
+        $tmp=Marker-Temp $slot
+        $f=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $bytes=$utf8.GetBytes($markerValue); $f.Write($bytes,0,$bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
+        [IO.File]::Move($tmp,(Path-In $slot $marker))
+        Stage-Pause marker
     }
     if ($selected.category -eq 'settings') {
         Write-Text 'docs' 'контроль.txt' 'Контроль.'
@@ -451,17 +478,13 @@ function Restore-Run($J) {
             $owned[$slot] = $false
             $emptyInterrupted[$slot] = $false
             try {
-                $record = @($J.rootRecords | Where-Object slot -eq $slot)
-                $recordMatches = $record.Count -eq 1 -and [IO.Directory]::Exists($roots[$slot]) -and [long]$record[0].createdTicks -eq (Get-Item -LiteralPath (Assert-PlainPath $roots[$slot]) -Force).CreationTimeUtc.Ticks
-                $owned[$slot] = $recordMatches -and (Bytes-Is $slot $marker $markerValue)
-                if (-not $owned[$slot] -and ($J.state -eq 'preparing' -or @($J.removingRoots) -contains $slot) -and [IO.Directory]::Exists($roots[$slot])) {
-                    $contents = @(Get-ChildItem -LiteralPath (Assert-PlainPath $roots[$slot]) -Force)
-                    if ($recordMatches) {
-                        if ($contents.Count -eq 0) { $emptyInterrupted[$slot] = $true }
-                        elseif ($J.state -eq 'preparing' -and $contents.Count -eq 1 -and $contents[0].Name -ceq $marker -and -not $contents[0].PSIsContainer -and -not ($contents[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -and $contents[0].Length -eq 0) {
-                            $emptyInterrupted[$slot] = $true
-                        }
-                    }
+                $p=Assert-PlainPath $roots[$slot]
+                if (-not [IO.Directory]::Exists($p)) { continue }
+                $record=Intent-Record $J $slot
+                $matches=$null -ne $record -and $null -ne $record.createdTicks -and [long]$record.createdTicks -eq (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks
+                $owned[$slot]=$matches -and (Bytes-Is $slot $marker $markerValue)
+                if (-not $owned[$slot] -and $null -ne $record -and (($J.state -eq 'preparing' -and ($null -eq $record.createdTicks -or $matches)) -or ($matches -and @($J.removingRoots) -contains $slot))) {
+                    $emptyInterrupted[$slot]=@(Get-ChildItem -LiteralPath $p -Force).Count -eq 0
                 }
             } catch { $errors.Add('marker:'+ $slot) }
         }
@@ -487,12 +510,9 @@ function Restore-Run($J) {
                         }
                         Remove-Known $slot $marker $false
                     } elseif ($emptyInterrupted[$slot]) {
-                        $record = @($J.rootRecords | Where-Object slot -eq $slot)
-                        if ($record.Count -ne 1 -or [long]$record[0].createdTicks -ne (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks) { throw 'Directory identity changed; use checkpoint.' }
-                        # Recheck exact contents immediately before acting; only our
-                        # journaled interrupted empty directory or empty marker.
-                        if ($contents.Count -eq 1 -and $contents[0].Name -ceq $marker -and -not $contents[0].PSIsContainer -and -not ($contents[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -and $contents[0].Length -eq 0) { Remove-Known $slot $marker $false }
-                        elseif ($contents.Count -ne 0) { throw 'Interrupted root changed; use checkpoint.' }
+                        $record=Intent-Record $J $slot
+                        if ($null -eq $record -or ($null -ne $record.createdTicks -and [long]$record.createdTicks -ne (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks)) { throw 'Directory identity changed; use checkpoint.' }
+                        if ($contents.Count -ne 0) { throw 'Interrupted root changed; use checkpoint.' }
                     } else { throw 'Root marker absent or changed; do not delete.' }
                     [IO.Directory]::Delete($p,$false)
                 }
@@ -500,6 +520,17 @@ function Restore-Run($J) {
             } catch { $errors.Add('root:'+ $slot) }
         }
     } else { $errors = @() }
+    if ($J.state -ne 'restored') {
+        foreach ($slot in $roots.Keys) {
+            try {
+                if ($null -ne (Intent-Record $J $slot)) {
+                    $tmp=Marker-Temp $slot
+                    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+                    elseif (Test-Path -LiteralPath $tmp) { throw 'Unexpected marker staging path.' }
+                }
+            } catch { $errors.Add('marker-temp:'+ $slot) }
+        }
+    }
     $extra = @(Compare-Outside $J.outside)
     $original = @($J.original | ForEach-Object { Reg-Mark $_ }) -join ';'
     $actual = @(Read-Reg | ForEach-Object { Reg-Mark $_ }) -join ';'
@@ -526,7 +557,7 @@ try {
             }
             if (Test-Path -LiteralPath $journalPath) { throw 'Use a fresh RunId for every attempt.' }
             foreach ($root in $roots.Values) { if (Test-Path -LiteralPath $root) { throw 'A fixture path already exists; choose a fresh RunId.' } }
-            $j = [ordered]@{version=3;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@()}
+            $j = [ordered]@{version=4;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;original=@(Read-Reg);outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@()}
             if ($Case -eq 2) {
                 $protected = @($j.original | Where-Object name -eq 'ShowSuperHidden')[0]
                 if ($protected.exists -and $protected.value -ne 0) { throw 'Case 2 requires protected system files hidden before Prepare; use the standard VM baseline.' }

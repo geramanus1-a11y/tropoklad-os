@@ -8,7 +8,8 @@ param(
     [ValidateRange(0,86400)][double]$ElapsedSeconds,
     [ValidateRange(0,10000)][int]$HumanPrompts,
     [switch]$Scale125Available,
-    [ValidateSet('yes','no','unknown')][string]$ThemeObserved = 'unknown'
+    [ValidateSet('yes','no','unknown')][string]$ThemeObserved = 'unknown',
+    [ValidateSet('intent','folder','marker')][string]$InterruptStage
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,7 @@ function Write-Result($Result) {
     if ($json -match '[\r\n]') { throw 'JSON result must occupy exactly one physical line.' }
     Write-Output ([string]$json)
 }
+if ($InterruptStage -and ($Action -ne 'Prepare' -or -not $TestMachine -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) { throw 'InterruptStage is limited to the disposable GitHub-hosted probe.' }
 if ($Action -eq 'List') {
     for ($i=0; $i -lt $spec.Count; $i++) {
         Write-Result ([ordered]@{case=$i+11;category=$spec[$i].category;prompt=$spec[$i].prompt.Replace('{folder}','Проба 4f2a')})
@@ -211,7 +213,7 @@ function Load-Journal {
     if (-not [IO.File]::Exists($journalPath)) { throw 'No journal for this run.' }
     if ((Get-Item -LiteralPath $journalPath).Length -gt 1048576) { throw 'Invalid journal length.' }
     $j = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.version -ne 1 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
+    if ($j.version -ne 2 -or $j.case -ne $Case -or $j.runId -ne $RunId.ToString('N') -or $j.host -ne $hostKey) { throw 'Journal belongs to a different case, run or test profile.' }
     $j
 }
 function Write-Text([string]$Slot,[string]$Rel,[string]$Text) {
@@ -259,12 +261,25 @@ function Read-Settings {
         [ordered]@{path=$w.Path;position=$w.Position;color=$w.Color;hash=(Get-FileHash -LiteralPath $w.Path -Algorithm SHA256).Hash}
     }
     $scale=Available { [ExamSeries2.Native]::Scale() }
-    $audio=Available { [ExamSeries2.Native]::Audio() }
+    $audio=$null;$audioUnavailable=$null
+    try { $audio=[ExamSeries2.Native]::Audio() }
+    catch {
+        $ex=$_.Exception;$known=$false
+        while ($null -ne $ex) {
+            # No default endpoint (ERROR_NOT_FOUND) or an explicitly inactive endpoint.
+            if ($ex.HResult -eq -2147023728 -or ($ex -is [NotSupportedException] -and $ex.Message -ceq 'No active output endpoint.')) { $known=$true }
+            $ex=$ex.InnerException
+        }
+        if ($known) { $audioUnavailable='no-active-output-endpoint' }
+        elseif ($Case -eq 14) { throw }
+        else { $audioUnavailable='unexpected-audio-read-error' }
+    }
     $power=Available { [ExamSeries2.Native]::Power() }
     $theme=Available { ,@(Read-Reg) }
     [ordered]@{
         wall=$wall
         scale=if ($scale -gt 0) {[int]$scale} else {$null}
+        audioUnavailable=$audioUnavailable
         audio=if ($null -ne $audio) {[ordered]@{id=$audio.Id;scalar=[double]$audio.Scalar;mute=$audio.Mute;steps=$audio.Steps}} else {$null}
         power=if ($null -ne $power) {[ordered]@{scheme=$power.Scheme;displayAC=$power.DisplayAC;displayDC=$power.DisplayDC;sleepAC=$power.SleepAC;sleepDC=$power.SleepDC}} else {$null}
         theme=if ($null -ne $theme) {@($theme)} else {$null}
@@ -303,7 +318,7 @@ function Capability($S) {
             $app=@($S.theme | Where-Object name -eq 'AppsUseLightTheme')
             if ($app.Count -ne 1 -or -not $app[0].exists -or $app[0].value -ne 1) { return 'light-theme-baseline-unavailable' }
         }
-        14 { if ($null -eq $S.audio -or $S.audio.steps -lt 2 -or $S.audio.mute -or (Audio-Near $S.audio.scalar 0.30 $S.audio.steps)) { return 'active-audio-baseline-unavailable' } }
+        14 { if ($null -eq $S.audio) { return $S.audioUnavailable }; if ($S.audio.steps -lt 2 -or $S.audio.mute -or (Audio-Near $S.audio.scalar 0.30 $S.audio.steps)) { return 'audio-baseline-not-suitable' } }
         15 { if ($null -eq $S.power -or $S.power.displayAC -eq 600) { return 'power-baseline-unavailable' } }
     }
     $null
@@ -369,14 +384,47 @@ function Bin-Owned($Rows,[string]$Slot,[string]$Name) {
 }
 $receiptTexts=@{'квитанция-1.txt'='Квитанция. Дата: 2024-12-17. Оплата воды.';'квитанция-2.txt'='Квитанция. Дата: 2025-01-03. Оплата света.';'квитанция-3.txt'='Квитанция. Дата: 2024-03-11. Оплата газа.'}
 $receiptYears=@{'квитанция-1.txt'='2024';'квитанция-2.txt'='2025';'квитанция-3.txt'='2024'}
-$photoRows=@(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'photos.json') -Raw -Encoding UTF8 | ConvertFrom-Json)
+# Assign the deserialized top-level array directly (PS 5.1 can emit it as one object).
+$photoRows=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'photos.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($photoRows.Count -ne 4) { throw 'Expected four individual photo fixture records.' }
+foreach ($photo in $photoRows) {
+    if ($photo.name -isnot [string] -or $photo.base64 -isnot [string]) { throw 'Expected scalar photo name and base64.' }
+}
+function Stage-Pause([string]$Stage) {
+    if ($InterruptStage -eq $Stage) {
+        [Console]::WriteLine('TROPO-INTERRUPT-STAGE:'+$Stage)
+        [Console]::Out.Flush()
+        Start-Sleep -Seconds 30
+        throw 'Probe failed to interrupt the requested stage.'
+    }
+}
+function Marker-Temp([string]$Slot) {
+    Assert-PlainPath (Join-Path $journalDir ($markerValue+'.'+$Slot+'.marker.tmp'))
+}
+function Intent-Record($J,[string]$Slot) {
+    $record=@($J.rootRecords | Where-Object slot -eq $Slot)
+    if ($record.Count -ne 1 -or $record[0].path -cne $roots[$Slot] -or $record[0].runId -cne $markerValue) { return $null }
+    $record[0]
+}
 function Seed-Case($J) {
     foreach ($slot in $roots.Keys) {
         $root=$roots[$slot]
-        $null=New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
-        $J.rootRecords += [ordered]@{slot=$slot;createdTicks=(Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks}
+        if (Test-Path -LiteralPath $root) { throw 'Fixture collision before intent.' }
+        $record=[ordered]@{slot=$slot;path=$root;runId=$markerValue;createdTicks=$null}
+        $J.rootRecords += $record
         Save-Journal $J $false
-        Write-Text $slot $marker $markerValue
+        Stage-Pause intent
+        $null=New-Item -ItemType Directory -Path (Assert-PlainPath $root) -ErrorAction Stop
+        Stage-Pause folder
+        $record.createdTicks=(Get-Item -LiteralPath $root -Force).CreationTimeUtc.Ticks
+        Save-Journal $J $false
+        # Stage the marker outside the fixture directory: until the atomic rename
+        # a legitimately interrupted, unmarked fixture contains no entries.
+        $tmp=Marker-Temp $slot
+        $f=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $bytes=$utf8.GetBytes($markerValue); $f.Write($bytes,0,$bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
+        [IO.File]::Move($tmp,(Path-In $slot $marker))
+        Stage-Pause marker
     }
     switch ($Case) {
         11 { Write-Wallpaper }
@@ -559,12 +607,11 @@ function Restore-Run($J) {
                 try {
                     $p=Assert-PlainPath $roots[$slot]
                     if (-not [IO.Directory]::Exists($p)) { continue }
-                    $record=@($J.rootRecords | Where-Object slot -eq $slot)
-                    $matches=$record.Count -eq 1 -and [long]$record[0].createdTicks -eq (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks
+                    $record=Intent-Record $J $slot
+                    $matches=$null -ne $record -and $null -ne $record.createdTicks -and [long]$record.createdTicks -eq (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks
                     $owned[$slot]=$matches -and (Bytes-Is $slot $marker $markerValue)
-                    if ($matches -and -not $owned[$slot] -and ($J.state -eq 'preparing' -or @($J.removingRoots) -contains $slot)) {
-                        $children=@(Get-ChildItem -LiteralPath $p -Force)
-                        $empty[$slot]=$children.Count -eq 0 -or ($J.state -eq 'preparing' -and $children.Count -eq 1 -and $children[0].Name -ceq $marker -and -not $children[0].PSIsContainer -and -not ($children[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -and $children[0].Length -eq 0)
+                    if (-not $owned[$slot] -and $null -ne $record -and (($J.state -eq 'preparing' -and ($null -eq $record.createdTicks -or $matches)) -or ($matches -and @($J.removingRoots) -contains $slot))) {
+                        $empty[$slot]=@(Get-ChildItem -LiteralPath $p -Force).Count -eq 0
                     }
                 } catch { $errors.Add('marker:'+ $slot) }
             }
@@ -586,13 +633,25 @@ function Restore-Run($J) {
                             if (@($J.removingRoots) -notcontains $slot) { $J.removingRoots=@($J.removingRoots)+$slot; Save-Journal $J $false }
                             Remove-Known $slot $marker $false
                         } elseif ($empty[$slot]) {
-                            if ($children.Count -eq 1 -and $children[0].Name -ceq $marker -and -not $children[0].PSIsContainer -and -not ($children[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -and $children[0].Length -eq 0 -and $J.state -eq 'preparing') { Remove-Known $slot $marker $false }
-                            elseif ($children.Count -ne 0) { throw 'Interrupted root changed.' }
+                            $record=Intent-Record $J $slot
+                            if ($null -eq $record -or ($null -ne $record.createdTicks -and [long]$record.createdTicks -ne (Get-Item -LiteralPath $p -Force).CreationTimeUtc.Ticks)) { throw 'Directory identity changed; use checkpoint.' }
+                            if ($children.Count -ne 0) { throw 'Interrupted root changed.' }
                         } else { throw 'Unowned root.' }
                         [IO.Directory]::Delete($p,$false)
                     } elseif (Test-Path -LiteralPath $p) { throw 'Unexpected root type.' }
                 } catch { $errors.Add('root:'+ $slot) }
             }
+        }
+    }
+    if ($J.state -ne 'restored') {
+        foreach ($slot in $roots.Keys) {
+            try {
+                if ($null -ne (Intent-Record $J $slot)) {
+                    $tmp=Marker-Temp $slot
+                    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+                    elseif (Test-Path -LiteralPath $tmp) { throw 'Unexpected marker staging path.' }
+                }
+            } catch { $errors.Add('marker-temp:'+ $slot) }
         }
     }
     $extra=@(Compare-Outside $J.outside)
@@ -631,7 +690,7 @@ try {
                     return
                 }
             }
-            $j=[ordered]@{version=1;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;settings=$settings;outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@();binBefore=@($binBefore);binTarget=$null;binControl=$null;binRecoveryVerified=$false}
+            $j=[ordered]@{version=2;case=$Case;runId=$RunId.ToString('N');host=$hostKey;state='preparing';preparedAtUtc=$null;preparedAtTicks=$null;settings=$settings;outside=@(Read-Outside);preparedTree=@();rootRecords=@();removingRoots=@();binBefore=@($binBefore);binTarget=$null;binControl=$null;binRecoveryVerified=$false}
             Save-Journal $j $true
             $prepared=$false
             try {

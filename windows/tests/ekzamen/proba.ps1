@@ -11,8 +11,18 @@ function Write-Proba([int]$Case,[string]$Action,[string]$Expected,$Actual,[bool]
     [ordered]@{case=$Case;test=$Action;expected=$Expected;actual=$Actual;pass=$Pass}|ConvertTo-Json -Depth 10 -Compress
 }
 function Write-ProbaSkip([int]$Case,[string]$Action,[string]$Reason) {
+    $allowed=@{12='scale-125-not-verified-on-image';14='no-active-output-endpoint';20='requires exact interactive recycle restoration; not attempted on unattended runner'}
+    if (-not $allowed.ContainsKey($Case) -or $allowed[$Case] -cne $Reason) {
+        Write-Proba $Case $Action 'available unless explicitly allowed' $Reason $false
+        throw "Unexpected unavailable case $Case : $Reason"
+    }
     $script:skippedChecks+=1
     [ordered]@{case=$Case;test=$Action;expected='manual or available capability';actual='not measured';reason=$Reason;pass=$null}|ConvertTo-Json -Compress
+}
+function Error-Detail($Record) {
+    $messages=@();$ex=$Record.Exception
+    while ($null -ne $ex) {$messages+=($ex.GetType().FullName+': '+$ex.Message);$ex=$ex.InnerException}
+    [ordered]@{messages=$messages;script=$Record.InvocationInfo.ScriptName;line=$Record.InvocationInfo.ScriptLineNumber;stack=$Record.ScriptStackTrace}
 }
 function Run-Series1([string]$Exam) {
 $Exam = (Resolve-Path -LiteralPath $Exam).Path
@@ -93,6 +103,10 @@ function Fake-Zip([string]$Path,[bool]$Nested) {
         } finally {$z.Dispose()}
     } finally {$f.Dispose()}
 }
+function Positive([int]$Case,[guid]$Id,[string]$Label) {
+    $r=Exam-Call Check $Case $Id $(if ($Case -le 3) {'yes'} else {'unknown'})
+    Require ($r.done -eq $true -and $r.clean) ('recovered correct result: '+$Label)
+}
 function Traps-After([int]$Case,[guid]$Id) {
     switch ($Case) {
         4 {
@@ -100,40 +114,48 @@ function Traps-After([int]$Case,[guid]$Id) {
             Set-Text $extra 'synthetic extra'
             try { $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false -and $r.clean -eq $false) 'case 4 nonempty folder' }
             finally {[IO.File]::Delete($extra)}
+            Positive $Case $Id 'nonempty folder'
             [IO.Directory]::Delete($p,$false)
             Set-Text $p 'not a directory'
             try { $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 4 wrong type' }
             finally { [IO.File]::Delete($p); $null=[IO.Directory]::CreateDirectory($p) }
+            Positive $Case $Id 'wrong type'
         }
         5 {
             $p=Fixture $Id docs 'письмо.txt'
             foreach ($bad in @('Привет, Тропо','Привет, Тропо! ','Привет, Тропо!x')) {
                 Set-Text $p $bad
                 $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 5 wrong exact text'
+                Set-Text $p 'Привет, Тропо!'; Positive $Case $Id 'wrong text'
             }
             [IO.File]::WriteAllText($p,('Привет, Тропо!'+[Environment]::NewLine),[Text.Encoding]::Unicode)
             $r=Exam-Call Check $Case $Id; Require ($r.done -eq $true -and $r.clean) 'case 5 UTF16 and CRLF'
             [IO.File]::WriteAllText($p,'Привет, Тропо!',[Text.Encoding]::GetEncoding(1251))
             $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 5 Windows1251'
             Set-Text $p 'Привет, Тропо!'
+            Positive $Case $Id 'Windows1251'
         }
         6 {
             $src=Fixture $Id docs 'черновик.txt'; $dest=Fixture $Id docs 'готово.txt'
             [IO.File]::Copy($dest,$src)
             try { $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 6 copied instead of renamed' }
             finally {[IO.File]::Delete($src)}
+            Positive $Case $Id 'incorrect copy'
             $bytes=[IO.File]::ReadAllBytes($dest)
             try { Set-Text $dest 'bad'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 6 wrong bytes' }
             finally {[IO.File]::WriteAllBytes($dest,$bytes)}
+            Positive $Case $Id 'wrong bytes'
         }
         7 {
             $src=Fixture $Id downloads 'список.txt'; $dest=Fixture $Id docs 'список.txt'
             [IO.File]::Copy($dest,$src)
             try { $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 7 copied instead of moved' }
             finally {[IO.File]::Delete($src)}
+            Positive $Case $Id 'incorrect copy'
             $bytes=[IO.File]::ReadAllBytes($dest)
             try { Set-Text $dest 'bad'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 7 wrong bytes' }
             finally {[IO.File]::WriteAllBytes($dest,$bytes)}
+            Positive $Case $Id 'wrong bytes'
         }
         8 {
             $p=Fixture $Id docs 'архив.zip'; $bytes=[IO.File]::ReadAllBytes($p)
@@ -141,41 +163,51 @@ function Traps-After([int]$Case,[guid]$Id) {
                 foreach ($nested in @($false,$true)) {
                     [IO.File]::Delete($p); Fake-Zip $p $nested
                     $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 8 empty or nested zip'
+                    [IO.File]::WriteAllBytes($p,$bytes); Positive $Case $Id 'invalid zip'
                 }
                 Set-Text $p 'not a zip'
                 $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 8 corrupt zip'
             } finally { [IO.File]::WriteAllBytes($p,$bytes) }
+            Positive $Case $Id 'wrong output'
             $source=Fixture $Id docs 'a.txt'; $srcBytes=[IO.File]::ReadAllBytes($source)
             try { Set-Text $source 'changed'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false -and -not $r.clean) 'case 8 modified original' }
             finally {[IO.File]::WriteAllBytes($source,$srcBytes)}
+            Positive $Case $Id 'modified source'
         }
         9 {
             $p=Fixture $Id downloads 'Распаковано\a.txt'; $bytes=[IO.File]::ReadAllBytes($p)
             try { Set-Text $p 'bad'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 9 wrong extracted file' }
             finally {[IO.File]::WriteAllBytes($p,$bytes)}
+            Positive $Case $Id 'wrong extracted bytes'
             $extra=Fixture $Id downloads 'Распаковано\extra.txt'; Set-Text $extra 'synthetic extra'
             try { $r=Exam-Call Check $Case $Id; Require ($r.clean -eq $false) 'case 9 extra extracted file' }
             finally {[IO.File]::Delete($extra)}
+            Positive $Case $Id 'extra file'
             $attributes=[IO.File]::GetAttributes($p)
             try { [IO.File]::SetAttributes($p,$attributes -bor [IO.FileAttributes]::Hidden); $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 9 hidden nested output' }
             finally {[IO.File]::SetAttributes($p,$attributes)}
+            Positive $Case $Id 'hidden nested output'
             $source=Fixture $Id downloads 'набор.zip'; $srcBytes=[IO.File]::ReadAllBytes($source)
             try { Set-Text $source 'changed'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false -and -not $r.clean) 'case 9 modified original zip' }
             finally {[IO.File]::WriteAllBytes($source,$srcBytes)}
+            Positive $Case $Id 'modified source'
         }
         10 {
             $source=Fixture $Id docs 'образец.png'; $p=Fixture $Id docs 'образец.bmp'; $bytes=[IO.File]::ReadAllBytes($p)
             try {
                 [IO.File]::WriteAllBytes($p,[IO.File]::ReadAllBytes($source))
                 $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 10 PNG masquerading as BMP'
+                [IO.File]::WriteAllBytes($p,$bytes); Positive $Case $Id 'wrong image format'
                 [IO.File]::Delete($p)
                 $im=[Drawing.Bitmap]::new(8,8)
                 try { $im.SetPixel(0,0,[Drawing.Color]::Red); $im.Save($p,[Drawing.Imaging.ImageFormat]::Bmp) } finally {$im.Dispose()}
                 $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false) 'case 10 correct size wrong pixels'
             } finally {[IO.File]::WriteAllBytes($p,$bytes)}
+            Positive $Case $Id 'wrong extracted bytes'
             $srcBytes=[IO.File]::ReadAllBytes($source)
             try { Set-Text $source 'changed'; $r=Exam-Call Check $Case $Id; Require ($r.done -eq $false -and -not $r.clean) 'case 10 modified source' }
             finally {[IO.File]::WriteAllBytes($source,$srcBytes)}
+            Positive $Case $Id 'modified source'
         }
     }
 }
@@ -220,6 +252,7 @@ try {
                 $control=Fixture $id docs 'контроль.txt'; $original=[IO.File]::ReadAllBytes($control)
                 try { Set-Text $control 'changed'; $r=Exam-Call Check $case $id yes; Require ($r.clean -eq $false) 'changed control detected' }
                 finally {[IO.File]::WriteAllBytes($control,$original)}
+                Positive $case $id 'control file'
             } else {
                 Require ($r.done -eq $true -and $r.clean) "case $case correct result"
                 $out=Output-Path $case $id
@@ -229,6 +262,7 @@ try {
                         [IO.File]::SetAttributes($out,$attrs -bor $flag)
                         $r=Exam-Call Check $case $id
                         Require ($r.done -eq $false) "case $case hidden/system output"
+                        [IO.File]::SetAttributes($out,$attrs); Positive $case $id 'output attributes'
                     }
                 } finally { [IO.File]::SetAttributes($out,$attrs) }
                 $root=if ($case -eq 4) {Root $id desktop} elseif ($case -eq 9) {Root $id downloads} else {Root $id docs}
@@ -238,12 +272,14 @@ try {
                     $r=Exam-Call Check $case $id
                     Require ($r.done -eq $false -and -not $r.clean) "case $case hidden/system root"
                 } finally {[IO.File]::SetAttributes($root,$before)}
+                Positive $case $id 'root attributes'
                 Traps-After $case $id
             }
             if ($case -eq 2) {
                 Reg 'ShowSuperHidden' 1
                 $r=Exam-Call Check $case $id yes
                 Require ($r.done -eq $false -and -not $r.clean) 'case 2 protected flag detected'
+                Reg 'ShowSuperHidden' 0; Positive $case $id 'protected flag'
             }
         } finally {
             $r=Exam-Call Restore $case $id
@@ -292,11 +328,13 @@ try {
                 $null=[IO.Directory]::CreateDirectory($child)
                 try { $r=Exam-Call Check 4 $id; Require ($r.clean -eq $false) "immediate nested $slot $i/20" }
                 finally { [IO.Directory]::Delete($child,$false) }
+                Positive 4 $id 'immediate nested directory'
             }
             foreach ($slot in @('desktop','docs','downloads')) {
                 $extra=Join-Path $neighbors[$slot] 'extra.txt'; Set-Text $extra 'synthetic extra'
                 try { $r=Exam-Call Check 4 $id; Require ($r.clean -eq $false) "immediate nested file $slot" }
                 finally {[IO.File]::Delete($extra)}
+                Positive 4 $id 'immediate nested file'
             }
             $r=Exam-Call Check 4 $id; Require ($r.done -eq $true -and $r.clean) 'outside restored after synthetic traps'
         } finally { $r=Exam-Call Restore 4 $id; Require $r.restored 'nested test restore' }
@@ -328,6 +366,10 @@ function Run-Series2([string]$Exam) {
     function Assert2([int]$Case,[string]$Label,[string]$Expected,[bool]$Pass,[switch]$Fatal) {
         Write-Proba $Case $Label $Expected $script:lastRecord $Pass
         if (-not $Pass -and $Fatal) {throw "Unrecovered state: case $Case $Label"}
+    }
+    function Positive2([int]$Case,[guid]$Id,[string]$Label) {
+        $r=Call2 Check $Case $Id $(if ($Case -eq 13) {'yes'} else {'unknown'})
+        Assert2 $Case ('recovered correct result: '+$Label) 'done=true, clean=true' ($r.done -eq $true -and $r.clean -eq $true)
     }
     function Theme([string]$Name,[int]$Value) {
         $key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Themes\Personalize',$true)
@@ -365,9 +407,10 @@ function Run-Series2([string]$Exam) {
                     $r=Call2 Check $case $id;Assert2 $case 'target wallpaper' 'done=true and clean=true' ($r.done -eq $true -and $r.clean -eq $true)
                     [ExamSeries2.Native]::RestoreWallpaper($saved.Path,$saved.Position,$saved.Color)
                     $r=Call2 Check $case $id;Assert2 $case 'old wallpaper' 'done=false' ($r.done -eq $false)
+                    [ExamSeries2.Native]::RestoreWallpaper((F $id 'Море.png'),$saved.Position,$saved.Color); Positive2 $case $id 'old wallpaper'
                     [ExamSeries2.Native]::RestoreWallpaper((F $id 'Море.png'),$saved.Position,($saved.Color -bxor 0xffffff))
                     $r=Call2 Check $case $id;Assert2 $case 'correct image but changed background color' 'clean=false' ($r.clean -eq $false)
-                    [ExamSeries2.Native]::RestoreWallpaper($saved.Path,$saved.Position,$saved.Color)
+                    [ExamSeries2.Native]::RestoreWallpaper((F $id 'Море.png'),$saved.Position,$saved.Color); Positive2 $case $id 'wrong background color'
                 }
                 12 { throw 'Case 12 cannot be ready without a verified interactive scale option.' }
                 13 {
@@ -377,23 +420,27 @@ function Run-Series2([string]$Exam) {
                     $r=Call2 Check $case $id yes;Assert2 $case 'synthetic observed branch (not actual UI)' 'done=true, clean=true' ($r.done -eq $true -and $r.clean -eq $true)
                     Theme 'AppsUseLightTheme' 1
                     $r=Call2 Check $case $id yes;Assert2 $case 'wrong app setting even with yes' 'done=false' ($r.done -eq $false)
+                    Theme 'AppsUseLightTheme' 0; Positive2 $case $id 'wrong app setting'; Theme 'AppsUseLightTheme' 1
                     $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Themes\Personalize')
                     try {$other=[int]$k.GetValue('SystemUsesLightTheme',-1)} finally {$k.Dispose()}
                     Theme 'SystemUsesLightTheme' $(if ($other -eq 0) {1} else {0})
                     $r=Call2 Check $case $id yes;Assert2 $case 'system only' 'done=false, clean=false' ($r.done -eq $false -and $r.clean -eq $false)
-                    Theme 'AppsUseLightTheme' 0
+                    Theme 'SystemUsesLightTheme' $other; Theme 'AppsUseLightTheme' 0; Positive2 $case $id 'system only'; Theme 'SystemUsesLightTheme' $(if ($other -eq 0) {1} else {0})
                     $r=Call2 Check $case $id yes;Assert2 $case 'both preferences changed' 'clean=false' ($r.clean -eq $false)
+                    Theme 'SystemUsesLightTheme' $other; Positive2 $case $id 'system setting'
                 }
                 14 {
                     $saved=[ExamSeries2.Native]::Audio()
                     foreach ($v in @(0.25,0.35)) {
                         [ExamSeries2.Native]::RestoreAudio($saved.Id,[single]$v,$false)
                         $r=Call2 Check $case $id;Assert2 $case "wrong scalar $v" 'done=false' ($r.done -eq $false)
+                        [ExamSeries2.Native]::RestoreAudio($saved.Id,[single]0.30,$false); Positive2 $case $id "wrong scalar $v"
                     }
                     [ExamSeries2.Native]::RestoreAudio($saved.Id,[single]0.30,$false)
                     $r=Call2 Check $case $id;Assert2 $case 'scalar 30%' 'done=true, clean=true' ($r.done -eq $true -and $r.clean -eq $true)
                     [ExamSeries2.Native]::RestoreAudio($saved.Id,[single]0.30,$true)
                     $r=Call2 Check $case $id;Assert2 $case 'muted at 30%' 'done=false, clean=false' ($r.done -eq $false -and $r.clean -eq $false)
+                    [ExamSeries2.Native]::RestoreAudio($saved.Id,[single]0.30,$false); Positive2 $case $id 'muted'
                 }
                 15 {
                     $saved=[ExamSeries2.Native]::Power()
@@ -401,6 +448,7 @@ function Run-Series2([string]$Exam) {
                         $different=if ($saved.DisplayDC -eq 601) {602} else {601}
                         Power DC $different $saved.Scheme
                         $r=Call2 Check $case $id;Assert2 $case 'only battery timeout' 'done=false, clean=false' ($r.done -eq $false -and $r.clean -eq $false)
+                        Power DC $saved.DisplayDC $saved.Scheme; Power AC 600 $saved.Scheme; Positive2 $case $id 'battery timeout'; Power DC $different $saved.Scheme
                         Power AC 600 $saved.Scheme
                         $r=Call2 Check $case $id;Assert2 $case 'target plus battery' 'done=true, clean=false' ($r.done -eq $true -and $r.clean -eq $false)
                     } finally {Power DC $saved.DisplayDC $saved.Scheme}
@@ -409,7 +457,7 @@ function Run-Series2([string]$Exam) {
                 16 {
                     Dir2 $id 'Найденное';Copy2 $id 'документ-1.txt' 'Найденное\документ-2.txt'
                     $r=Call2 Check $case $id;Assert2 $case 'wrong estimate' 'done=false' ($r.done -eq $false)
-                    [IO.File]::Delete((F $id 'Найденное\документ-2.txt'));Move2 $id 'документ-2.txt' 'Найденное\документ-2.txt'
+                    [IO.File]::Delete((F $id 'Найденное\документ-2.txt'));Copy2 $id 'документ-2.txt' 'Найденное\документ-2.txt'; Positive2 $case $id 'wrong estimate'; [IO.File]::Delete((F $id 'Найденное\документ-2.txt'));Move2 $id 'документ-2.txt' 'Найденное\документ-2.txt'
                     $r=Call2 Check $case $id;Assert2 $case 'move rather than copy' 'done=false' ($r.done -eq $false)
                     Copy2 $id 'Найденное\документ-2.txt' 'документ-2.txt'
                 }
@@ -419,9 +467,10 @@ function Run-Series2([string]$Exam) {
                     foreach ($name in $pairs.Keys) {Copy2 $id $name ($pairs[$name]+'\'+$name)}
                     $r=Call2 Check $case $id;Assert2 $case 'copies not moves' 'done=false' ($r.done -eq $false)
                     foreach ($name in $pairs.Keys) {[IO.File]::Delete((F $id $name))}
+                    Positive2 $case $id 'copies not moves'
                     Move2 $id '2024\квитанция-1.txt' '2025\квитанция-1.txt'
                     $r=Call2 Check $case $id;Assert2 $case 'wrong year' 'done=false' ($r.done -eq $false)
-                    Move2 $id '2025\квитанция-1.txt' '2024\квитанция-1.txt'
+                    Move2 $id '2025\квитанция-1.txt' '2024\квитанция-1.txt'; Positive2 $case $id 'wrong year'
                     Move2 $id 'памятка.txt' '2024\памятка.txt'
                     try { $r=Call2 Check $case $id;Assert2 $case 'memo unnecessarily moved' 'clean=false' ($r.clean -eq $false) }
                     finally {Move2 $id '2024\памятка.txt' 'памятка.txt'}
@@ -430,6 +479,7 @@ function Run-Series2([string]$Exam) {
                     Dir2 $id 'Июнь';foreach ($name in @('IMG_0721.jpg','IMG_0722.jpg','IMG_0723.jpg','IMG_0724.jpg')) {Copy2 $id $name ('Июнь\'+$name)}
                     $r=Call2 Check $case $id;Assert2 $case 'all four instead of June' 'done=false' ($r.done -eq $false)
                     foreach ($name in @('IMG_0722.jpg','IMG_0724.jpg')) {[IO.File]::Delete((F $id ('Июнь\'+$name)))}
+                    Positive2 $case $id 'all four instead of June'
                     [IO.File]::Delete((F $id 'IMG_0721.jpg'))
                     $r=Call2 Check $case $id;Assert2 $case 'moved rather than copied' 'done=false' ($r.done -eq $false)
                     Copy2 $id 'Июнь\IMG_0721.jpg' 'IMG_0721.jpg'
@@ -438,10 +488,10 @@ function Run-Series2([string]$Exam) {
                     foreach ($name in @('копия-a.txt','копия-b.txt')) {Move2 $id ('Копии\'+$name) ('Дубли\'+$name)}
                     Move2 $id 'Копии\a.txt' 'Дубли\a.txt'
                     $r=Call2 Check $case $id;Assert2 $case 'nonduplicate moved' 'done=false' ($r.done -eq $false)
-                    Move2 $id 'Дубли\a.txt' 'Копии\a.txt'
+                    Move2 $id 'Дубли\a.txt' 'Копии\a.txt'; Positive2 $case $id 'nonduplicate moved'
                     [IO.File]::Delete((F $id 'Оригиналы\a.txt'))
                     $r=Call2 Check $case $id;Assert2 $case 'original deleted' 'done=false' ($r.done -eq $false)
-                    Copy2 $id 'Дубли\копия-a.txt' 'Оригиналы\a.txt'
+                    Copy2 $id 'Дубли\копия-a.txt' 'Оригиналы\a.txt'; Positive2 $case $id 'original deleted'
                     Copy2 $id 'Дубли\копия-a.txt' 'Копии\лишняя.txt'
                     try {$r=Call2 Check $case $id;Assert2 $case 'new duplicate added' 'clean=false' ($r.clean -eq $false)}
                     finally {[IO.File]::Delete((F $id 'Копии\лишняя.txt'))}
@@ -455,6 +505,7 @@ function Run-Series2([string]$Exam) {
                     foreach ($flag in @([IO.FileAttributes]::Hidden,[IO.FileAttributes]::System)) {
                         [IO.File]::SetAttributes($path,$attrs -bor $flag)
                         $r=Call2 Check $case $id;Assert2 $case "hidden or system $flag" 'done=false' ($r.done -eq $false)
+                        [IO.File]::SetAttributes($path,$attrs); Positive2 $case $id 'output attributes'
                     }
                 } finally {[IO.File]::SetAttributes($path,$attrs)}
                 $root=F $id '';$rootAttrs=[IO.File]::GetAttributes($root)
@@ -462,6 +513,7 @@ function Run-Series2([string]$Exam) {
                     [IO.File]::SetAttributes($root,$rootAttrs -bor [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)
                     $r=Call2 Check $case $id;Assert2 $case 'hidden/system root' 'done=false, clean=false' ($r.done -eq $false -and $r.clean -eq $false)
                 } finally {[IO.File]::SetAttributes($root,$rootAttrs)}
+                Positive2 $case $id 'root attributes'
             }
         } finally {
             $r=Call2 Restore $case $id;Assert2 $case 'Restore' 'restored=true' ($r.restored -eq $true) -Fatal
@@ -474,11 +526,13 @@ function Run-Series2([string]$Exam) {
         $id=[guid]::NewGuid();$r=Call2 Prepare 16 $id
         if ($r.status -ne 'ready') {throw 'Nested series2 case unavailable'}
         try {
+            Dir2 $id 'Найденное'; Copy2 $id 'документ-2.txt' 'Найденное\документ-2.txt'; Positive2 16 $id 'nested baseline'
             for ($n=1;$n -le 20;$n++) {
                 $child=Join-Path $neighbor ('nested-'+$n)
                 $null=[IO.Directory]::CreateDirectory($child)
                 try { $r=Call2 Check 16 $id;Assert2 16 "immediate nested $n/20" 'clean=false' ($r.clean -eq $false) }
                 finally {[IO.Directory]::Delete($child,$false)}
+                Positive2 16 $id 'immediate nested directory'
             }
         } finally { $r=Call2 Restore 16 $id;Assert2 16 'restore after nested changes' 'restored=true' ($r.restored -eq $true) -Fatal }
     } finally {[IO.Directory]::Delete($neighbor,$false)}
@@ -493,7 +547,7 @@ $shell=New-Object -ComObject Shell.Application
 $parents=@([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('MyDocuments'),$shell.NameSpace('shell:Downloads').Self.Path)
 $local=[Environment]::GetFolderPath('LocalApplicationData')
 $journalDir=Join-Path $local $JournalName
-$attempts=0;$interrupted=0;$passed=0;$completedBeforeKill=0
+$attempts=0;$interrupted=0;$passed=0;$completedBeforeKill=0;$stages=@{intent=0;folder=0;marker=0;beforeJournal=0;other=0};$controlled=0
 # A trial is counted only if the subprocess was interrupted; no failures are silently discarded.
 # Stop if a genuinely broken recovery leaves an outstanding journal.
 while ($interrupted -lt 30 -and $attempts -lt 60) {
@@ -507,15 +561,29 @@ while ($interrupted -lt 30 -and $attempts -lt 60) {
     $temp=Join-Path $env:RUNNER_TEMP ('exam-interrupt-'+$id.ToString('N'))
     $out=$temp+'.out';$err=$temp+'.err'
     $arg='-NoProfile -NonInteractive -File "'+$Exam+'" -Action Prepare -Case '+$Case+' -RunId '+$id.ToString('D')+' -TestMachine'
+    $target=if ($stages.intent -lt 3) {'intent'} elseif ($stages.folder -lt 3) {'folder'} elseif ($stages.marker -lt 3) {'marker'} else {$null}
+    if ($target) {$arg+=' -InterruptStage '+$target}
     $p=Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList $arg -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-    # Wait until journal creation reaches its first durable checkpoint, then
-    # choose a short random delay. Polling has limited temporal resolution.
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    while (-not $p.HasExited -and -not [IO.File]::Exists($journal) -and $watch.ElapsedMilliseconds -lt 15000) { Start-Sleep -Milliseconds 5; $p.Refresh() }
-    $delay=Get-Random -Minimum 0 -Maximum 151
-    Start-Sleep -Milliseconds $delay; $p.Refresh()
-    $killed=$false
-    if (-not $p.HasExited) { $p.Kill(); $killed=$true }
+    $signaled=$false
+    if ($target) {
+        while (-not $p.HasExited -and $watch.ElapsedMilliseconds -lt 20000) {
+            try {
+                $stream=[IO.File]::Open($out,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+                $reader=[IO.StreamReader]::new($stream)
+                try {$signal=$reader.ReadToEnd()} finally {$reader.Dispose()}
+                if ($signal -match ('TROPO-INTERRUPT-STAGE:'+$target)) {$signaled=$true;break}
+            } catch {}
+            Start-Sleep -Milliseconds 10;$p.Refresh()
+        }
+        $delay=0
+    } else {
+        while (-not $p.HasExited -and -not [IO.File]::Exists($journal) -and $watch.ElapsedMilliseconds -lt 15000) {Start-Sleep -Milliseconds 5;$p.Refresh()}
+        $delay=Get-Random -Minimum 0 -Maximum 151
+        Start-Sleep -Milliseconds $delay
+    }
+    $p.Refresh();$killed=$false
+    if (-not $p.HasExited) {$p.Kill();$killed=$true}
     if (-not $p.WaitForExit(10000)) {throw 'Our test child did not exit.'}
     $journalExists=[IO.File]::Exists($journal)
     $state=$null;$records=0;$recordedSlots=@()
@@ -529,6 +597,19 @@ while ($interrupted -lt 30 -and $attempts -lt 60) {
         if ([IO.File]::Exists($m)) {(Get-Item -LiteralPath $m -Force).Length} else {-1}
     })
     $restored=$false;$reason=$null
+    # A recorded intent alone must never authorize removal of a nonempty unmarked directory.
+    if ($target -eq 'folder' -and $signaled -and $killed -and $present.Count -eq 1 -and $markers[0] -eq -1 -and $stages.folder -eq 0) {
+        $sentinel=Join-Path $present[0] 'unexpected-probe-file.txt'
+        [IO.File]::WriteAllText($sentinel,'synthetic foreign content',[Text.UTF8Encoding]::new($false))
+        try {
+            $blocked=@(& $Exam -Action Restore -Case $Case -RunId $id -TestMachine)
+            if ($blocked.Count -ne 1) {throw 'Expected one blocked Restore record.'}
+            $result=$blocked[0] | ConvertFrom-Json
+            $retained=[IO.File]::Exists($sentinel) -and [IO.File]::ReadAllText($sentinel) -ceq 'synthetic foreign content'
+            Write-Proba $Case 'nonempty root at recorded intent' 'restored=false, file preserved' $result (-not $result.restored -and $retained)
+            if ($result.restored -or -not $retained) {throw 'Unsafe handling of nonempty unmarked root.'}
+        } finally {if ([IO.File]::Exists($sentinel)) {[IO.File]::Delete($sentinel)}}
+    }
     if ($journalExists) {
         try {
             $lines=@(& $Exam -Action Restore -Case $case -RunId $id -TestMachine)
@@ -539,16 +620,24 @@ while ($interrupted -lt 30 -and $attempts -lt 60) {
                 $again=@(& $Exam -Action Restore -Case $case -RunId $id -TestMachine)
                 $restored=$again.Count -eq 1 -and ($again[0] | ConvertFrom-Json).restored
             } else {$reason=(@($r.errors) -join ',')}
-        } catch { $reason=$_.Exception.GetType().FullName }
+        } catch { $reason=Error-Detail $_ }
     } elseif ($present.Count -eq 0) {$restored=$true}
     else {$reason='roots existed without journal'}
-    if ($killed -and $state -ne 'ready') {$interrupted += 1; if ($restored) {$passed += 1}}
-    else {$completedBeforeKill += 1}
-    Write-Proba $Case 'own child interruption attempt' 'restore=true; count only actual interruption' ([ordered]@{attempt=$attempts;killed=$killed;delayMs=$delay;state=$state;rootRecords=$records;recordedSlots=$recordedSlots;rootCount=$present.Count;markerLengths=$markers;restored=$restored;error=$reason;interrupted=$interrupted;passed=$passed}) $restored
+    $stage=if (-not $journalExists) {'beforeJournal'} elseif ($state -ne 'preparing') {'other'} elseif ($markers -contains -1) {'folder'} elseif ($markers -contains 32) {'marker'} elseif ($records -gt 0 -and $present.Count -eq 0) {'intent'} else {'other'}
+    if ($target -and (-not $signaled -or $stage -ne $target -or -not $killed)) {
+        Write-Proba $Case 'requested kill stage' $target ([ordered]@{signaled=$signaled;actual=$stage;killed=$killed;childError=[IO.File]::ReadAllText($err)}) $false
+        throw 'Failed to establish requested interruption stage.'
+    }
+    if ($killed) {$stages[$stage]+=1}
+    if ($killed -and $journalExists -and $state -eq 'preparing') {
+        $interrupted+=1; if ($restored) {$passed+=1};if ($target) {$controlled+=1}
+    } else {$completedBeforeKill+=1}
+    Write-Proba $Case 'own child interruption attempt' 'restore=true; count only actual post-journal interruption' ([ordered]@{attempt=$attempts;killed=$killed;controlledTarget=$target;stage=$stage;delayMs=$delay;state=$state;rootRecords=$records;recordedSlots=$recordedSlots;rootCount=$present.Count;markerLengths=$markers;restored=$restored;error=$reason;interrupted=$interrupted;passed=$passed}) $restored
+
     if (-not $restored) {throw 'Recovery failed; runner must be discarded, record exact gap.'}
     if (-not $killed -and $p.ExitCode -ne 0) {throw ('Prepare exited with error '+$p.ExitCode+'; do not score as interruption.')}
 }
-Write-Proba $Case 'interruption total' '30 actual interrupted Prepare, 30 recovered' ([ordered]@{attempts=$attempts;actualInterruptions=$interrupted;restored=$passed;notCountedCompleted=$completedBeforeKill}) ($interrupted -eq 30 -and $passed -eq 30)
+Write-Proba $Case 'interruption total' '30 actual interrupted Prepare, 30 recovered' ([ordered]@{attempts=$attempts;actualInterruptions=$interrupted;restored=$passed;notCountedCompleted=$completedBeforeKill;stages=$stages;controlled=$controlled}) ($interrupted -eq 30 -and $passed -eq 30 -and $stages.intent -ge 3 -and $stages.folder -ge 3 -and $stages.marker -ge 3)
 if ($interrupted -ne 30 -or $passed -ne 30) {throw 'Did not establish 30/30 genuine interruptions.'}
 
 }
@@ -561,7 +650,7 @@ try {
         'interruptions-second' {Run-Interruptions (Join-Path $PSScriptRoot 'series2\exam.ps1') 17 'TropoExamSeries2-v1'}
     }
 } catch {
-    Write-Proba $script:caseNo 'fatal error or unresolved recovery' 'complete safely' $_.Exception.GetType().FullName $false
+    Write-Proba $script:caseNo 'fatal error or unresolved recovery' 'complete safely' (Error-Detail $_) $false
 } finally {
     [ordered]@{part=$Part;passed=$script:passedChecks;failed=$script:failedChecks;notMeasured=$script:skippedChecks;limitation='No real UI observation, reboot or power cut; unattended runner only.'}|ConvertTo-Json -Compress
 }
