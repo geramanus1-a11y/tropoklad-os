@@ -48,18 +48,21 @@ sealed class FakeScreen : IScreen
 {
     readonly Queue<string> _answers;
     public readonly List<string> Said = new();
+    public readonly List<Tone> Tones = new();
     public int Asked;
+    public Action<string>? OnAgree;
 
     public FakeScreen(params string[] answers) => _answers = new(answers);
 
     public string All => string.Join("\n", Said);
-    public void Say(string text, Tone tone = Tone.Plain) => Said.Add(text);
+    public void Say(string text, Tone tone = Tone.Plain) { Said.Add(text); Tones.Add(tone); }
     public void Busy(string text) { }
 
     public bool Agree(string question)
     {
         Asked++;
         Said.Add(question);
+        OnAgree?.Invoke(question);
         return _answers.Count > 0 && Words.Yes(_answers.Dequeue());
     }
 

@@ -34,6 +34,10 @@ public sealed class Gate
     const string PermissionDetails = "Наш сервер получит код, по которому узнаёт этот компьютер. Выключить можно командой «забудь ключ».";
     public const string Question = "Сам не понял. Отправлять эту и следующие непонятные фразы через наш сервер к сторонней нейросети? " + PermissionDetails;
     internal const string ConnectQuestion = "Подключить нейросеть без ключа? Непонятные фразы пойдут через наш сервер к сторонней нейросети. " + PermissionDetails;
+    public const string TalkQuestion = "Отвечать мне поможет сторонняя нейросеть, вопросы пойдут к ней через наш сервер. Можно? "
+        + "Уйдут твои фразы, конец этого разговора, последние дела, мои заметки о тебе, время и нагрузка компьютера, а ещё файл, который пишу по твоей просьбе. "
+        + "Похожее на пароли и ключи вырежу. " + PermissionDetails;
+    internal const int MaxTalk = 24000;
     const string Away = "Нейросеть сейчас не отвечает, работаю без неё.";
     const int MaxAnswer = 64 * 1024, MaxBits = 26;
     const long MaxCount = 1L << 53;   // больше честный счёт не бывает, а long переполнился бы
@@ -48,6 +52,7 @@ public sealed class Gate
     sealed class State
     {
         public bool? Agreed { get; set; }
+        public bool? Talks { get; set; }
         public string Key { get; set; } = "";
         public bool Guest { get; set; }
         /// <summary>Номер последнего запроса. Пишем до отправки: повтор номера шлюз примет за украденный ключ.</summary>
@@ -72,7 +77,8 @@ public sealed class Gate
     readonly Func<byte[], byte[]> _protect, _unprotect;
     State _s = new();
     bool _shut, _deaf, _reborn;
-    long _pause, _solved;
+    long _pause, _solved, _stopAt = long.MinValue;
+    bool _stopSeen, _stopHas;
 
     public Gate(string file, Uri? address = null, Func<string, string, IDictionary<string, string>, byte[], GateAnswer>? send = null, Func<DateTimeOffset>? now = null)
     {
@@ -87,8 +93,11 @@ public sealed class Gate
         Load();
     }
 
+    internal string FilePath => _file;
     /// <summary>Ещё не спрашивали: null.</summary>
     public bool? Agreed => _s.Agreed;
+    /// <summary>Согласие на разговор через наш сервер. Ещё не спрашивали: null.</summary>
+    public bool? Talks => _s.Talks;
     /// <summary>Можно ли сейчас спрашивать. Шлюз не пустил: молчим до следующего запуска.</summary>
     public bool Open => !_shut && !Unavailable && _s.Agreed != false;
 
@@ -96,57 +105,130 @@ public sealed class Gate
 
     internal void Allow(bool yes, Action? saveBrain)
     {
-        using FileStream alone = Alone();
-        Load();
-        if (_deaf) throw new TropoException("Не могу прочитать настройки нейросети. Проверь, есть ли доступ к файлу gate.json.");
-        bool? previous = _s.Agreed;
-        bool missing = !Unavailable && previous == null;
-        _s.Agreed = yes;
-        try { Save(); Unavailable = false; }
-        catch { Load(); throw; }
-        if (saveBrain == null) return;
-        try { saveBrain(); }
-        catch
+        if (!yes) MarkStop();
+        else ReadStop();
+        try
         {
-            // Пока держим gate.json.lock, никто не мог передумать в другом окне.
-            try
+            using FileStream alone = Alone(yes ? 3 : 10);
+            Load();
+            if (_deaf) throw new TropoException("Не могу прочитать настройки нейросети. Проверь, есть ли доступ к файлу gate.json.");
+            bool? previous = _s.Agreed, talks = _s.Talks;
+            bool missing = !Unavailable && previous == null && talks == null;
+            _s.Agreed = yes;
+            if (!yes) _s.Talks = false;
+            try { Save(); Unavailable = false; }
+            catch { Load(); throw; }
+            if (saveBrain == null) return;
+            try { saveBrain(); }
+            catch
             {
-                if (missing) File.Delete(_file);
-                else if (previous == true) { _s.Agreed = true; Save(); }
+                // Пока держим gate.json.lock, никто не мог передумать в другом окне.
+                try
+                {
+                    if (missing) File.Delete(_file);
+                    else { _s.Agreed = previous; _s.Talks = talks; Save(); }
+                }
+                finally { Load(); }
+                throw;
             }
-            finally { Load(); }
-            throw;
+        }
+        finally
+        {
+            if (!yes) ClearStop();
+        }
+    }
+
+    public void AllowTalk(bool yes)
+    {
+        if (!yes) MarkStop();
+        else ReadStop();
+        try
+        {
+            using FileStream alone = Alone(yes ? 3 : 10);
+            Load();
+            if (_deaf) throw new TropoException(
+                "Не могу прочитать настройки нейросети. Проверь, есть ли доступ к файлу gate.json.");
+            _s.Talks = yes;
+            if (yes) _s.Agreed = true;
+            try { Save(); Unavailable = false; }
+            catch { Load(); throw; }
+        }
+        finally
+        {
+            if (!yes) ClearStop();
         }
     }
 
     public Wish Choose(string phrase)
     {
-        if (_shut) return new(Intent.Unknown);
-        using FileStream alone = Alone();
-        Load();   // вторая копия Тропо могла за это время сходить к шлюзу
-        if (Unavailable || _s.Agreed != true) return new(Intent.Unknown);   // пока ждали, человек мог передумать в другом окне
-        long now = Local();
-        if (_s.Until > now && _s.Until - now <= 172800) throw new TropoException(_s.Why);
-        if (_pause > now && _pause - now <= 3600) throw new TropoException($"Слишком часто спрашиваю нейросеть. Подожди {_pause - now} с.");
         // Похожее на пароль вырезаем: серверу оно ни к чему.
-        phrase = Malysh.Memory.Hide(phrase);
-        phrase = Text.Limit(phrase, 500);
-        string body = Json(new() { ["fraza"] = phrase, ["umeyu"] = Actions.Keys.ToArray() });
-        while (true)
+        string clean = Text.Limit(Malysh.Memory.Hide(phrase), 500);
+        string text = Exchange("/v1/vybor", () => Json(new() { ["fraza"] = clean, ["umeyu"] = Actions.Keys.ToArray() }), false);
+        return text == "" ? new(Intent.Unknown) : Parse(Read(text) ?? new());
+    }
+
+    /// <summary>Разговор с инструментами через наш сервер. Возвращает сырой ответ или пустоту, если спрашивать нельзя.</summary>
+    /// <remarks>Тело запроса не длиннее MaxTalk байт собирает Chat, а для мыши 46000 байт собирает Work.</remarks>
+    public string Converse(Dictionary<string, object> request, bool patient = false)
+    {
+        request["model"] = "tropo";
+        string body = Json(request);
+        return Exchange("/v1/chat/completions", () => body, true, patient);
+    }
+
+    string Exchange(string path, Func<string> body, bool talk, bool patient = false)
+    {
+        if (_shut) return "";
+        var previous = NetworkWait.Cancelled;
+        NetworkWait.Cancelled = () => StopRequested() || previous?.Invoke() == true;
+        FileStream? alone = null;
+        try
         {
-            try
+            alone = Alone(3);
+            Load();   // вторая копия Тропо могла за это время сходить к шлюзу
+            if (Unavailable || _s.Agreed != true || talk && _s.Talks != true) return "";   // пока ждали, человек мог передумать в другом окне
+            long now = Local();
+            if (_s.Until > now && _s.Until - now <= 172800) throw new TropoException(_s.Why);
+            if (_pause > now && _pause - now <= 3600) throw new TropoException($"Слишком часто спрашиваю нейросеть. Подожди {_pause - now} с.");
+            string data = body();
+            bool Pause(int wait)
             {
-                using CngKey key = Key();
-                if (!_s.Guest) Join(key);
-                return Parse(Ask(key, "POST", "/v1/vybor", _ => body));
+                alone?.Dispose();
+                alone = null;
+                for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < wait * 1000L;)
+                {
+                    NetworkWait.Check();
+                    Thread.Sleep(50);
+                }
+                NetworkWait.Check();
+                alone = Alone(3);
+                Load();
+                return !(Unavailable || _s.Agreed != true || talk && _s.Talks != true);
             }
-            catch (DeadKeyException) when (!_reborn)
+            while (true)
             {
-                _reborn = true;
-                (_s.Key, _s.Guest, _s.Count) = ("", false, 0);
-                Save();
+                try
+                {
+                    using CngKey key = Key();
+                    if (!_s.Guest) Join(key);
+                    return AskText(key, "POST", path, _ => data, patient, Pause);
+                }
+                catch (DeadKeyException) when (!_reborn)
+                {
+                    _reborn = true;
+                    (_s.Key, _s.Guest, _s.Count) = ("", false, 0);
+                    Save();
+                }
+                catch (TropoException) when (_shut) { return ""; }
             }
-            catch (TropoException) when (_shut) { return new(Intent.Unknown); }
+        }
+        finally
+        {
+            alone?.Dispose();
+            NetworkWait.Cancelled = previous;
+            _stopAt = long.MinValue;
+            _stopHas = false;
+            _stopSeen = false;
         }
     }
 
@@ -188,9 +270,12 @@ public sealed class Gate
     }
 
     /// <summary>Один вопрос шлюзу. Повторяет, только если разошлись часы или номер, и каждую причину по разу.</summary>
-    Dictionary<string, object> Ask(CngKey key, string method, string path, Func<long, string> body)
+    Dictionary<string, object> Ask(CngKey key, string method, string path, Func<long, string> body) => Read(AskText(key, method, path, body)) ?? new();
+
+    string AskText(CngKey key, string method, string path, Func<long, string> body, bool patient = false, Func<int, bool>? pause = null)
     {
         bool clock = false, count = false;
+        int rates = 0;
         while (true)
         {
             // Решённая задача годится один раз: для второй нужна другая секунда.
@@ -207,7 +292,7 @@ public sealed class Gate
             Save();
             GateAnswer answer = _send(method, path, Headers(key, method, path, time, _s.Count, data), data);
             Dictionary<string, object>? said = Read(answer.Body);
-            if (answer.Code == 200 && said != null) return said;
+            if (answer.Code == 200 && said != null) return answer.Body;
             Dictionary<string, object>? error = said != null && said.TryGetValue("error", out object inner) ? inner as Dictionary<string, object> : null;
             object? Field(string name) => error != null && error.TryGetValue(name, out object value) || said != null && said.TryGetValue(name, out value) ? value : null;
             string code = Field("code") as string ?? "", message = Clean(Field("message") as string);
@@ -227,11 +312,35 @@ public sealed class Gate
                 case (428, _): throw new PuzzleException(Field("bit") is int bits ? bits : 0);
                 case (429, "rate_limit"):
                     int rest = Math.Max(1, Math.Min(3600, answer.Wait));
+                    if (patient && rates < 2)
+                    {
+                        rates++;
+                        int wait = Math.Max(1, Math.Min(15, rest));
+                        if (pause != null)
+                        {
+                            if (!pause(wait)) return "";
+                        }
+                        else
+                        {
+                            for (var sleep = Stopwatch.StartNew(); sleep.ElapsedMilliseconds < wait * 1000L;)
+                            {
+                                NetworkWait.Check();
+                                Thread.Sleep(50);
+                            }
+                        }
+                        NetworkWait.Check();
+                        continue;
+                    }
                     _pause = Local() + rest;
                     throw new TropoException($"Слишком часто спрашиваю нейросеть. Подожди {rest} с.");
                 case (429, _):
                     _s.Until = Local() + Math.Max(60, Math.Min(172800, answer.Wait));
-                    _s.Why = message == "" ? "На сегодня вопросы к нейросети кончились, работаю без неё." : message;
+                    // Время называем местное: шлюз не знает, где человек.
+                    // Секунды округляем вверх: иначе в названную минуту ещё рано. Сервер срока не сказал: не выдумываем.
+                    DateTime open = DateTimeOffset.FromUnixTimeSeconds((_s.Until + 59) / 60 * 60).LocalDateTime;
+                    string when = answer.Wait <= 0 ? "Попробуй позже."
+                        : "Снова смогу " + (answer.Wait >= 86400 ? open.ToString("dd.MM", CultureInfo.InvariantCulture) + " " : "") + "в " + open.ToString("HH:mm", CultureInfo.InvariantCulture) + ".";
+                    _s.Why = code == "daily_quota" || message == "" ? $"На сегодня вопросы к нейросети кончились. {when} Программы, звук и починка работают и без неё." : message;
                     Save();
                     throw new TropoException(_s.Why);
                 case (407, _): throw new TropoException(NetworkWait.ProxyLogin);
@@ -398,41 +507,108 @@ public sealed class Gate
     }
 
     /// <summary>Запросы строго по одному на человека: терминал и малыш ждут друг друга. Программу убили, Windows отпустит файл сама.</summary>
-    FileStream Alone()
+    FileStream Alone(int seconds)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_file))!);
-        return Kit.Alone(_file + ".lock", 3);
+        return Kit.Alone(_file + ".lock", seconds);
+    }
+
+    void MarkStop()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_file))!);
+            File.WriteAllText(_file + ".stop", "");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+    }
+
+    void ClearStop()
+    {
+        try { File.Delete(_file + ".stop"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        _stopAt = long.MinValue;
+        _stopHas = false;
+        _stopSeen = false;
+    }
+
+    /// <summary>В другом окне просят забыть ключ. Смотрим не чаще раза в полсекунды.</summary>
+    internal bool StopRequested()
+    {
+        long now = Environment.TickCount;
+        if (!_stopHas || unchecked(now - _stopAt) < 0 || unchecked(now - _stopAt) >= 500)
+        {
+            _stopAt = now;
+            _stopHas = true;
+            _stopSeen = ReadStop();
+        }
+        return _stopSeen;
+    }
+
+    bool ReadStop()
+    {
+        try
+        {
+            string file = _file + ".stop";
+            if (!File.Exists(file)) return false;
+            if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromMinutes(1))
+            {
+                File.Delete(file);
+                return false;
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException
+            or ArgumentException or NotSupportedException) { return false; }
     }
 
     public bool Unavailable { get; private set; }
 
     public void Load()
     {
-        _s = new();
-        Unavailable = _deaf = false;
+        var fresh = new State();
+        bool unavailable = false, deaf = false;
         try
         {
             string? text = null;
             SettingsFile.Patient(() => text = SettingsFile.Read(_file));
-            if (text == null) return;
-            var json = new JavaScriptSerializer();
-            if (json.DeserializeObject(text) is not Dictionary<string, object> fields)
-                throw new FormatException();
-            // Не даём сериализатору преобразовать строку в согласие или округлить номер.
-            var values = new Dictionary<string, object>(fields, StringComparer.OrdinalIgnoreCase);
-            long Number(string name) => !values.TryGetValue(name, out var n) ? 0 :
-                n is int or long ? Convert.ToInt64(n) : throw new FormatException();
-            string Text(string name) => !values.TryGetValue(name, out var s) ? "" : s as string ?? throw new FormatException();
-            long count = Number("Count");
-            values.TryGetValue("Guest", out var guest);
-            if (!values.TryGetValue("Agreed", out var agreed) || agreed is not bool || count < 0 || count > MaxCount
-                || values.ContainsKey("Guest") && guest is not bool)
-                throw new FormatException();
-            _s = new State { Agreed = (bool)agreed, Key = Text("Key"), Guest = guest is true,
-                Count = count, Shift = Number("Shift"), Until = Number("Until"), Why = Text("Why") };
+            if (text != null)
+            {
+                var json = new JavaScriptSerializer();
+                if (json.DeserializeObject(text) is not Dictionary<string, object> fields)
+                    throw new FormatException();
+                // Не даём сериализатору преобразовать строку в согласие или округлить номер.
+                var values = new Dictionary<string, object>(fields, StringComparer.OrdinalIgnoreCase);
+                long Number(string name) => !values.TryGetValue(name, out var n) ? 0 :
+                    n is int or long ? Convert.ToInt64(n) : throw new FormatException();
+                string Text(string name) => !values.TryGetValue(name, out var s) ? "" : s as string ?? throw new FormatException();
+                long count = Number("Count");
+                values.TryGetValue("Guest", out var guest);
+                bool? agreed = null;
+                if (values.TryGetValue("Agreed", out var savedAgreed) && savedAgreed != null)
+                {
+                    if (savedAgreed is not bool yes) throw new FormatException();
+                    agreed = yes;
+                }
+                bool? talks = null;
+                if (values.TryGetValue("Talks", out var savedTalks) && savedTalks != null)
+                {
+                    if (savedTalks is not bool value) throw new FormatException();
+                    talks = value;
+                }
+                if (agreed is null && talks is null || talks == true && agreed != true
+                    || count < 0 || count > MaxCount || values.ContainsKey("Guest") && guest is not bool)
+                    throw new FormatException();
+                fresh = new State { Agreed = agreed, Talks = talks, Key = Text("Key"), Guest = guest is true,
+                    Count = count, Shift = Number("Shift"), Until = Number("Until"), Why = Text("Why") };
+            }
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or OverflowException or InvalidCastException or NullReferenceException) { Unavailable = true; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { Unavailable = _deaf = true; }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or OverflowException or InvalidCastException or NullReferenceException) { unavailable = true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { unavailable = true; deaf = true; }
+        if (unavailable) Unavailable = true;
+        _deaf = deaf;
+        _s = fresh;
+        Unavailable = unavailable;
     }
 
     void Save()

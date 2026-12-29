@@ -2,7 +2,7 @@
 
 **[Читать по-русски: README.md](README.md)** · English · [About Tropoklad OS](../../README.md)
 
-Tropo for Windows is a free program in a single file, `Tropo.exe`, that finds common faults in Windows 10 and 11, suggests one step at a time, waits for a yes and can undo the last step. It is the Windows version of Tropo, the assistant from Tropoklad OS. Version 0.2.2.
+Tropo for Windows is a free program in a single file, `Tropo.exe`, that finds common faults in Windows 10 and 11, suggests one step at a time, waits for a yes and can undo the last step. It is the Windows version of Tropo, the assistant from Tropoklad OS. Version 0.3.0.
 
 **Know this first:**
 - Tropo speaks Russian. It has only been tested on Russian Windows.
@@ -11,7 +11,7 @@ Tropo for Windows is a free program in a single file, `Tropo.exe`, that finds co
 
 ## How to download and check Tropo.exe
 
-1. Download `Tropo.exe` from the [tropo-windows-0.2.2 release](../../../../releases/tag/tropo-windows-0.2.2).
+1. Download `Tropo.exe` from the [tropo-windows-0.3.0 release](../../../../releases/tag/tropo-windows-0.3.0).
 2. Open PowerShell in the folder with the file and run
 
    ```
@@ -49,27 +49,33 @@ The terminal also recognises some English words: `no sound`, `no internet`, `dis
 
 The desktop character opens programs, folders and websites, changes the volume, controls the player, sets timers and switches desktops. It does these at once, without a question, and "undo" does not revert them. Such requests have to be in Russian. It also answers questions about Windows, such as how to take a screenshot, from its own help text, without an AI model.
 
+It writes files too: documents (`.docx`, or `.txt` if no program is registered for `.docx`), tables (`.csv`, or an `.html` page if no program is registered for `.csv`), single-file web pages (`.html`) and programs. They go to `Documents → Тропо`. An existing file is never overwritten, a new version gets a number. `.js`, `.bat` and other dangerous types that Windows would run on a double click are saved as `.txt`. `.py` and `.svg` are kept as they are: Tropo does not run them, but Windows can open them on a double click. It never runs the programs it writes.
+
+Without a key it can talk, write files, work with the mouse and show "press here" through our server. It asks once about talking and writing, and every time before it takes the mouse.
+
 ## Which AI does it use, and where do my words go?
 
 None at first. Ordinary phrases are handled by code. If Tropo does not understand a phrase, it asks for permission to send it through our server to a third-party AI model. Only the server is ours.
 
-- Our server receives the phrase and a fingerprint that tells one computer from another. The computer name and the Windows ID are not sent. Only the phrase goes on to the model.
-- Text that looks like a password or a key is cut out first. This works by pattern and can miss an unusual one, so do not type passwords.
-- The model only picks an action from a list. Tropo still waits for your yes before it changes Windows.
-- The limit is about 45 such phrases a day. If you refuse once, Tropo does not ask again.
+- In the terminal our server receives the phrase and a fingerprint that tells one computer from another. The computer name and the Windows ID are not sent. Only the phrase goes on to the model, which only picks an action from a list. Tropo still waits for your yes before it changes Windows.
+- Through our server the desktop character can talk, write files, work with the mouse and show "press here", after your permission. Our server receives your phrases, the last lines of the conversation, the last things you asked for, notes about you, the time and the computer's load, plus the same fingerprint. For a file it receives the name and your whole request, and when you ask for a change, the text of the last file the character wrote. For mouse work it receives the text of the window it works in: buttons, labels, fields and the open document, plus the names of open programs. On the desktop these are icon names, on the taskbar window titles. For "press here" it receives your question and the labels of that one window, without the text in its fields. No pictures go through our server. For "press here", if you have not yet been asked about talking through our server, it asks that first and then its own question. All of this goes on to a third-party model.
+- Text that looks like a password or a key is cut out first. This works by pattern and can miss an unusual one, so do not type passwords. No screen pictures go through our server. No files from your disk do either, except the last file the character wrote itself in `Documents → Тропо` (it does not read links or subfolders) and the start of a document open in the window where it works with the mouse. Notes and the earlier conversation are sent only from the character's conversation, not from the terminal.
+- If you refuse once, Tropo does not ask again. "ключ" turns it back on. Refusing the terminal phrases also turns off conversation through our server. "забудь ключ" turns both off.
+- There is one daily limit for everything: about 200 such phrases, or 50 answers in a conversation, or 10 tasks with files and the mouse. A big window or a long file uses more. Computers behind one router share the limit.
 
-You can connect your own model instead: any service with an `https://…/v1` address, or Ollama on the same computer at `http://127.0.0.1:11434/v1`. The key is encrypted with Windows DPAPI. Your own model is required for conversation and for working with the mouse. What a cloud service then sees:
+You can connect your own model instead: any service with an `https://…/v1` address, or Ollama on the same computer at `http://127.0.0.1:11434/v1`. The key is encrypted with Windows DPAPI. With it, the character can also send screen pictures. Without a key, the character can talk, write files, work with the mouse and show "press here" through our server, text only. What a cloud service then sees:
 
 - **In conversation:** your words, the earlier conversation, notes about you, recent tasks, the time and the computer's load.
-- **When it works with the mouse,** after your yes: the names of open programs, then the window it works in: its title, labels, the text in its fields, the start of an open document, and a picture. On the desktop and the taskbar it takes no picture, but it sends the names of all icons, which are the names of your files and folders, plus the taskbar buttons and the icons near the clock. If it finds a password field in that window, it takes no picture and does not read the field.
-- **When you ask where to press,** after your yes and only if it did not find the button itself: your question and the labels of that one window, without a picture and without the text in its fields.
+- **When it writes a file:** the file name and your whole request, and for a change also the text of the last file it wrote.
+- **When it works with the mouse,** after your yes: the names of open programs, then the window it works in: its title, labels, the text in its fields, the start of an open document. Your own model also gets a picture of that window, our server never does. On the desktop and the taskbar it takes no picture, but it sends the names of all icons, which are the names of your files and folders, plus the taskbar buttons, window titles on the taskbar and the icons near the clock. If it finds a password field in that window, it takes no picture and does not read the field.
+- **When you ask where to press,** after your yes and only if it did not find the button itself: your question and the labels of that one window, without a picture and without the text in its fields. If you have not yet been asked about talking through our server, it asks that first and then its own question.
 - **From the terminal:** only the phrase Tropo did not understand.
 
 Text that looks like a password or a key is cut out here too, by the same patterns. Nothing is cut out of the picture itself, so close anything private in that window first. With a local Ollama all of this stays on the computer.
 
 ## Can it control the mouse?
 
-Yes, with your own AI model and after a yes each time. It sees the names of open programs, and after that only the program it works in, including its menus and pop-up windows: the list of controls and a picture. On the desktop and the taskbar it reads the names of icons and buttons and takes no picture. Move the mouse or press a key and it stops. It may take a very small movement for jitter. The Stop button and Esc also stop it.
+Yes, with your own AI model or through our server without a key, and after a yes each time. With your own model it sees the names of open programs, and after that only the program it works in, including its menus and pop-up windows: the list of controls and a picture. Through our server it gets only text, with no pictures. On the desktop and the taskbar it reads the names of icons, buttons and window titles on the taskbar and takes no picture. Move the mouse or press a key and it stops. It may take a very small movement for jitter. The Stop button and Esc also stop it.
 
 It does not press buttons for payment, sending, publishing, deleting, installing, signing in or out, shutting down, restarting or sleep: it recognises them by their labels and tells you what to press. If a label says turn off or restart and it does not know what exactly, it asks. Before a plain Yes or OK, signing up or subscribing, a button in a language it does not know, or a button without a label, it asks you first. It does not open terminals, the registry editor, the task manager, password managers, remote access programs or windows with administrator rights. One task is limited to 30 questions to the model, 80 actions and about 8 minutes. It can replace text in a document and save it, so make a copy of anything important.
 
@@ -87,11 +93,11 @@ It does not install drivers, switch the sound output device without the mouse, r
 
 | Where | What |
 |---|---|
-| Windows 10, Russian, virtual machine | version 0.1.0: everything it could do then, and undo of every step that can be undone. A build before 0.2.0: AI without a key, the desktop character, sound repair and undo. Version 0.2.2: mouse and keyboard on a practice window, 16 tasks out of 16. No AI took part there, its answers were written in advance |
+| Windows 10, Russian, virtual machine | version 0.1.0: everything it could do then, and undo of every step that can be undone. A build before 0.2.0: AI without a key, the desktop character, sound repair and undo. Version 0.2.2: mouse and keyboard on a practice window, 16 tasks out of 16. No AI took part there, its answers were written in advance. Version 0.3.0 without a key, with a real AI model: conversation, a CV and a change in it, a table, a web page, a program, a sum in Calculator, a list in Notepad, dark mode, a folder on the desktop, "press here", the answer "no", and "забудь ключ" from another window in the middle of a task. Word and Excel were not installed there |
 | Windows 11 Pro 25H2, Russian, ordinary computer | version 0.1.0: sound, internet, disk space. The system was healthy, so there was nothing to repair |
 | Windows 11 Home 25H2, Russian, ordinary computer | builds before 0.2.0: mouse control with `qwen3.5:9b`, computer check, volume, reminders, deleting temporary files |
 
-Not tested: version 0.2.2 on Windows 11, installing programs and repairs on Windows 11, the AI without a key in the Tropo window on Windows 11, Windows in any language other than Russian, mouse work on websites, stopping the mouse with a real hand, the media player, switching desktops, two monitors, display scaling above 125%, Windows on ARM, stronger AI models.
+Not tested: version 0.3.0 on Windows 11, the finished files in Word and Excel, installing programs and repairs on Windows 11, the AI without a key in the Tropo window on Windows 11, Windows in any language other than Russian, mouse work on websites, stopping the mouse with a real hand, the media player, switching desktops, two monitors, display scaling above 125%, Windows on ARM, stronger AI models.
 
 ## How is it built?
 

@@ -188,11 +188,15 @@ public sealed class Talk
                 _screen.Say("Малыш сидит справа внизу. Пиши ему в поле под рисунком. Терминал можно закрыть, а можно оставить.");
                 break;
             case Intent.About:
-                _screen.Say("Я Тропо. " + (_brain.Ready ? $"Когда сам не понял фразу, спрашиваю нейросеть, которую подключил ты: {_brain.Host}. " + Told
+            {
+                string about = _brain.Ready ? $"Когда сам не понял фразу, спрашиваю нейросеть, которую подключил ты: {_brain.Host}. " + Told
                     : !_brain.Unavailable && _gate is { Agreed: true, Open: true }
                         ? "Если сам не понимаю фразу, отправляю её через наш сервер к сторонней нейросети. Прости, назвать её не могу."
-                        : "Обычные фразы понимаю сам, нейросеть сейчас не спрашиваю."));
+                        : "Обычные фразы понимаю сам, нейросеть сейчас не спрашиваю.";
+                if (!_brain.Ready && !_brain.Unavailable && _gate is { Open: true, Talks: true }) about += " Разговор с малышом тоже идёт через наш сервер.";
+                _screen.Say("Я Тропо. " + about);
                 break;
+            }
             case Intent.Undo: Tell(_engine.Undo(_screen.Agree, text => _screen.Say(text))); break;
             case Intent.History: History(); break;
             case Intent.Key: Connect(); break;
@@ -373,20 +377,30 @@ public sealed class Talk
         _screen.Say(rows.Count == 0 ? "Я ещё ничего не менял." : string.Join("\n", rows.Skip(Math.Max(0, rows.Count - 15))));
     }
 
-    void Connect()
+    void Connect() => Connect(_screen is not Screen);
+
+    internal void Connect(bool malysh)
     {
-        if (!_brain.Ready && !_brain.Unavailable && _gate is { Agreed: not true })
+        bool ask = malysh ? _gate is { Talks: not true } : _gate is { Agreed: not true };
+        if (!_brain.Ready && !_brain.Unavailable && ask && _gate != null)
         {
-            if (_screen.Agree(Gate.ConnectQuestion))
+            string question = malysh ? Gate.TalkQuestion : Gate.ConnectQuestion;
+            if (_screen.Agree(question))
             {
-                _gate.Allow(true);
-                _screen.Say("Готово. Если сам не пойму просьбу, спрошу нейросеть. Выключить: «забудь ключ».", Tone.Good);
+                if (malysh) _gate.AllowTalk(true);
+                else _gate.Allow(true);
+                _screen.Say(malysh
+                    ? "Готово, теперь можем и поговорить. Выключить: «забудь ключ»."
+                    : "Готово. Если сам не пойму просьбу, спрошу нейросеть. Выключить: «забудь ключ».", Tone.Good);
                 return;
             }
-            _gate.Allow(false);
+            if (malysh && _gate.Agreed == true) _gate.AllowTalk(false);
+            else _gate.Allow(false);
             _screen.Say("Хорошо. Тогда можно подключить свою.");
         }
-        _screen.Say("Нейросеть нужна, когда я сам не понял фразу, а малышу ещё и чтобы разговаривать и работать мышью. Она выбирает действие из моего списка, своих команд не запускает. Нужен твой ключ от сервиса с адресом вида https://…/v1. Стоит своя Ollama: адрес http://127.0.0.1:11434/v1, а ключ оставь пустым.");
+        _screen.Say("Своя нейросеть нужна, когда я сам не понял фразу, а малышу ещё и чтобы разговаривать и работать мышью, "
+            + "если не пользуешься нашим сервером. Она выбирает действие из моего списка, своих команд не запускает. "
+            + "Нужен твой ключ от сервиса с адресом вида https://…/v1. Стоит своя Ollama: адрес http://127.0.0.1:11434/v1, а ключ оставь пустым.");
         string address = _screen.Line("Адрес сервиса или Enter, чтобы выйти: ") ?? "";
         if (address == "") return;
         string model = _screen.Line("Имя модели: ") ?? "", key = _screen.Secret("Ключ (вместо букв будут звёздочки): ");

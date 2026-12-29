@@ -61,6 +61,7 @@ public sealed class Brain
 
     readonly string _file;
     readonly Func<byte[], byte[], byte[]> _protect, _unprotect;
+    readonly Gate? _gate;
     string _model = "", _key = "";
     Uri? _address;
 
@@ -73,16 +74,33 @@ public sealed class Brain
     public Brain(string file, Func<byte[], byte[], byte[]>? protect = null, Func<byte[], byte[], byte[]>? unprotect = null, Func<Dictionary<string, object>, string>? send = null)
     {
         _file = file;
+        _gate = null;
         _send = send;
         _protect = protect ?? ((data, salt) => ProtectedData.Protect(data, salt, DataProtectionScope.CurrentUser));
         _unprotect = unprotect ?? ((data, salt) => ProtectedData.Unprotect(data, salt, DataProtectionScope.CurrentUser));
         Load();
     }
 
+    Brain(Gate gate)
+    {
+        _file = "";
+        _gate = gate;
+        _send = null;
+        _protect = (data, salt) => data;
+        _unprotect = (data, salt) => data;
+    }
+
+    internal static Brain Through(Gate gate) => new(gate);
+    internal Gate? Server => _gate;
+
     /// <summary>Перечитывает подключение: ключ могли сменить в другом окне Тропо.</summary>
     public void Load()
     {
-        lock (_sync) LoadSettings();
+        lock (_sync)
+        {
+            if (_gate != null) { _gate.Load(); return; }
+            LoadSettings();
+        }
     }
 
     void LoadSettings()
@@ -111,12 +129,12 @@ public sealed class Brain
         get { lock (_sync) return _unavailable; }
         private set => _unavailable = value;
     }
-    public bool Ready { get { lock (_sync) return _address != null; } }
+    public bool Ready { get { lock (_sync) return _gate != null ? _gate.Open && _gate.Talks == true : _address != null; } }
     /// <summary>Ключ забыли в другом окне Тропо, а здесь он ещё в памяти.</summary>
-    public bool Forgotten => !File.Exists(_file);
-    public string Host { get { lock (_sync) return _address?.Host ?? ""; } }
+    public bool Forgotten => _gate == null && !File.Exists(_file);
+    public string Host { get { lock (_sync) return _gate != null ? "наш сервер" : _address?.Host ?? ""; } }
     /// <summary>Нейросеть на этом же компьютере: наружу ничего не уходит.</summary>
-    public bool Local { get { lock (_sync) return _address?.IsLoopback == true; } }
+    public bool Local { get { lock (_sync) return _gate != null ? false : _address?.IsLoopback == true; } }
 
     /// <summary>Запоминает подключение на время работы. На диск пишет <see cref="Save"/>.</summary>
     public void Use(string address, string model, string key)
@@ -141,6 +159,7 @@ public sealed class Brain
     {
         lock (_sync)
         {
+            if (_gate != null) return;
             string address = _address?.OriginalString ?? throw new TropoException("Нейросеть не подключена. Напиши «ключ».");
             SettingsFile.Save(_file, new Dictionary<string, string>
             {
@@ -154,6 +173,7 @@ public sealed class Brain
     {
         lock (_sync)
         {
+            if (_gate != null) return;
             File.Delete(_file);
             Unavailable = false;
             (_address, _model, _key) = (null, "", "");
@@ -175,12 +195,34 @@ public sealed class Brain
     /// </summary>
     public Reply Ask(IEnumerable<object> messages, object[]? tools = null) => Talk(messages.ToArray(), tools, false);
 
-    Reply Talk(object[] messages, object[]? tools, bool pick)
+    /// <summary>То же без инструментов и с длинным ответом: файл не влезает в обычный предел нашего сервера.</summary>
+    internal Reply Write(IEnumerable<object> messages, int limit) => Talk(messages.ToArray(), null, false, limit);
+
+    internal static Map GateRequest(object[] messages, object[]? tools, int limit = 700)
+    {
+        var body = new Map
+        {
+            ["model"] = "tropo",
+            ["messages"] = messages,
+            ["max_tokens"] = limit,
+            ["reasoning_effort"] = "none",
+        };
+        if (tools is { Length: > 0 }) body["tools"] = tools;
+        return body;
+    }
+
+    internal static int GateBytes(IEnumerable<object> messages, object[]? tools, int limit = 700)
+        => Encoding.UTF8.GetByteCount(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(GateRequest(messages.ToArray(), tools, limit)));
+
+    Reply Talk(object[] messages, object[]? tools, bool pick, int limit = 700)
     {
         int stop = System.Threading.Volatile.Read(ref _stops);
         Uri? address;
         string who, model, key;
         bool other, responses;
+        Gate? gate = _gate;
+        // Мышь и файл это работа, начатая с разрешения: из-за паузы в пару секунд её не бросаем.
+        bool patient = ReferenceEquals(tools, Malysh.Work.Tools) || limit > 700;
         lock (_sync)
         {
             (address, who, model, key) = (_address, _who, _model, _key);
@@ -208,9 +250,31 @@ public sealed class Brain
         string Submit(Map request)
         {
             lock (_sync) CheckCurrent();
+            if (gate != null)
+            {
+                var previous = NetworkWait.Cancelled;
+                NetworkWait.Cancelled = () => Interrupted() || previous?.Invoke() == true;
+                try
+                {
+                    NetworkWait.Check();
+                    string text = gate.Converse(request, patient);
+                    NetworkWait.Check();
+                    return text;
+                }
+                finally { NetworkWait.Cancelled = previous; }
+            }
             if (_send != null) return _send(request);
             if (address == null) throw new TropoException("Нейросеть не подключена. Напиши «ключ».");
             return Send(request, address, key, Interrupted);
+        }
+
+        if (gate != null)
+        {
+            string text = Submit(GateRequest(messages, tools, limit));
+            if (text == "") throw new TropoException("Нейросеть сейчас не отвечает, работаю без неё.");
+            Reply only = Answer(text);
+            lock (_sync) CheckCurrent();
+            return only;
         }
 
         var body = new Map { ["model"] = model, ["messages"] = messages };

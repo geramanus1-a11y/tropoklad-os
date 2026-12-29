@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Runtime.InteropServices;
 using System.Reflection;
 using System.Threading;
 using Microsoft.Win32;
@@ -100,8 +102,64 @@ sealed class Reach : IReach
         string address = Address(url, said);
         if (address == "") return new("Такой адрес открывать не стану, проверь его.", false);
         string host = new Uri(address).Host;
-        Process.Start(new ProcessStartInfo(address) { UseShellExecute = true })?.Dispose();
+        Browse(new Uri(address));
         return new($"Открыл {host} в браузере.");
+    }
+
+    /// <summary>
+    /// Отдаёт адрес браузеру человека. Сами, а не через Windows: после установки ещё одного браузера она спрашивает, чем открывать, и ждёт ответа.
+    /// </summary>
+    internal static void Browse(Uri address)
+    {
+        string about = Query(address);
+        // AbsoluteUri кавычек и пробелов не содержит, второй аргумент в строку не подсунуть.
+        ProcessStartInfo start = Browser(about) is { } browser
+            ? new(browser, "\"" + address.AbsoluteUri + "\"") { UseShellExecute = false }
+            : new(address.AbsoluteUri) { UseShellExecute = true };
+        Process.Start(start)?.Dispose();
+    }
+
+    /// <summary>Что открывать: http, https или местная страница. Остальное не открываем.</summary>
+    internal static string Query(Uri address)
+    {
+        const string only = "Открываю только сайты http и https и местные страницы .html или .htm.";
+        if (!address.IsAbsoluteUri || address.AbsoluteUri.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c is '"' or '\\'))
+            throw new TropoException(only);
+        if (address.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) return "http";
+        if (address.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return "https";
+        string ext = Path.GetExtension(address.LocalPath);
+        if (address.IsFile && !address.IsUnc && (ext.Equals(".html", StringComparison.OrdinalIgnoreCase) || ext.Equals(".htm", StringComparison.OrdinalIgnoreCase)))
+            return "https";
+        throw new TropoException(only);
+    }
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    static extern int AssocQueryString(uint flags, uint what, string about, string? verb, StringBuilder? answer, ref uint length);
+
+    /// <summary>Программа, которой Windows открывает сайты. Нет такой: пусто.</summary>
+    static string? Browser(string about) => Associated(about);
+
+    /// <summary>Программа из Windows для расширения или вида. Проверяем, что это настоящий .exe, а не заглушка.</summary>
+    internal static string? Associated(string about)
+    {
+        const uint verify = 0x40, program = 2;
+        uint length = 1024;
+        var answer = new StringBuilder((int)length);
+        try
+        {
+            if (AssocQueryString(verify, program, about, "open", answer, ref length) != 0) return null;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or PlatformNotSupportedException) { return null; }
+        string path = answer.ToString();
+        return ProgramFile(path) ? path : null;
+    }
+
+    internal static bool ProgramFile(string path)
+    {
+        string file = Path.GetFileName(path);
+        return path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(path)
+            && !file.Equals("OpenWith.exe", StringComparison.OrdinalIgnoreCase)
+            && !file.Equals("LaunchWinApp.exe", StringComparison.OrdinalIgnoreCase);
     }
 
     static readonly Dictionary<string, (string Place, string Title)> Folders = new()

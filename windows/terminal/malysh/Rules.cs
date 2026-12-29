@@ -238,7 +238,7 @@ public static partial class Permit
     static readonly Regex Reset = new("^(?:очистить(?: запись)?|clear(?: entry)?)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex Sum = new(@"^[\d .,+*/%()=-]{1,200}$", RegexOptions.CultureInvariant);
 
-    static readonly Regex Device = new(@"\A(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|\z)", Any);
+    internal static readonly Regex Device = new(@"\A(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|\z)", Any);
 
     static Verdict FileName(Thing focus, string text)
     {

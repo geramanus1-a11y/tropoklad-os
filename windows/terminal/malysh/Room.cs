@@ -215,7 +215,7 @@ sealed partial class Room : IRoom, IQuiet, ITextRoom
     public Result Site(string address)
     {
         Say("Открываю " + new Uri(address).Host);
-        return Open(() => Process.Start(new ProcessStartInfo(address) { UseShellExecute = true })?.Dispose());
+        return Open(() => Reach.Browse(new Uri(address)));
     }
 
     public Result Tune(Section page)

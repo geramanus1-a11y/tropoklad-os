@@ -40,6 +40,8 @@ public static class Phrases
     internal static readonly Regex Question = new(@"\?\s*$|^(?:а |ну |и )*(?:что|чего|как|какой|какая|какие|когда|где|куда|зачем|почему|сколько|кто)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     // Раскладку меняем только у целой команды. Адреса и названия на латинице оставляем как есть.
+    static readonly Regex NoName = new(@"^(?:(?:какую|какой|что|как\w+)[ -]?(?:нибудь|то)\b|чтоб(?:ы)?\b|для\b|котор\w+\b)", Any);
+
     static string Command(string text)
     {
         string s = Plain(text);
@@ -50,6 +52,7 @@ public static class Phrases
                 s = swapped;
         }
         s = Hey.Replace(s, "").Trim(' ', '.', '!', '?', ',');
+        s = Regex.Replace(s, @"[\s,]+(?:пожалуйста|пожалуста|плиз)$", "", Any);
         s = Regex.Replace(s, @"^открои", "открой", Any);
         s = Regex.Replace(s, @"^(открой|запусти|покажи)(?=[а-я])|^сделай(?=(?:по)?(?:громче|тише)$)|^(выруби|включи|выключи)(?=звук$)|^(таймер|громкость|звук)(?=[0-9])|^(нет)(?=звука$|интернета$)", "$& ", Any);
         return s;
@@ -109,6 +112,8 @@ public static class Phrases
             wish = new(Intent.Unknown);
         bool talk = ready && (wish.Intent is Intent.Unknown or Intent.Help or Intent.Exit or Intent.Leave ||
             text.Split(' ').Length > 6 && wish.Intent is not (Intent.Install or Intent.Undo or Intent.About or Intent.Key or Intent.ForgetKey));
+        // «Установи программу, чтобы открывать пдф»: названия нет, какую взять, подскажет нейросеть.
+        if (ready && wish.Intent == Intent.Install && NoName.IsMatch(wish.Name)) talk = true;
         return (null, wish, talk, "");
     }
 
@@ -135,7 +140,7 @@ public static class Phrases
         if (Is(@"(?:звук|громкость) наполовину")) return New("volume", ("to", "50"));
         if (Is(@"(?:включи|верни) звук|звук (?:включи|верни)")) return New("volume", ("mute", false));
         if (Is(@"(?:выключи|отключи|убери|выруби) звук|звук (?:выключи|отключи|убери|выруби)|сделай без звука|без звука сделай")) return New("volume", ("mute", true));
-        if (Is(@"(?:(?:поставь |видео |музыку )?на |нажми )?пауз[ау]|останови (?:музыку|видео)")) return New("player", ("do", "pause"));
+        if (Is(@"(?:(?:поставь )?(?:видео |музыку |песню )?на |нажми |поставь )?пауз[ау]|останови (?:музыку|видео)")) return New("player", ("do", "pause"));
         if (Is(@"(?:продолжи|сними с паузы|включи дальше)(?: музыку| видео)?")) return New("player", ("do", "play"));
         if (Is(@"след\.? (?:трек|песня|видео)")) return New("player", ("do", "next"));
         if (Is(@"(?:верни |включи )?прошл\w+ (?:трек|песню|видео)")) return New("player", ("do", "previous"));

@@ -130,9 +130,12 @@ sealed class Nook : Form, IScreen, IHere
     readonly Gauges _gauges = new();
     readonly Reminders _reminders;
     readonly Brain _brain = Kit.Brain();
+    readonly Gate _gate = Kit.Gate();
+    readonly Brain _ours;
     readonly int _hereProcess = System.Diagnostics.Process.GetCurrentProcess().Id;
     readonly Here _here;
     readonly Halo _halo;
+    Brain? _chosenMind;
     Kit? _kit;
     Updates? _updates;
     readonly string _file = Path.Combine(Kit.Home, "malysh.json");
@@ -158,6 +161,7 @@ sealed class Nook : Form, IScreen, IHere
     public Nook(string demo = "")
     {
         _demo = demo != "";
+        _ours = Brain.Through(_gate);
         _voice = new Voice(() => new VoiceProcess(), Later, () => VoiceRestricted);
         _voice.Changed += VoiceChanged;
         _voice.Notice += VoiceNotice;
@@ -1031,7 +1035,8 @@ sealed class Nook : Form, IScreen, IHere
     void Greet()
     {
         _paper.Add("Привет! Я Тропо. Пиши мне в поле снизу: «открой калькулятор», «нет звука», «таймер 10 минут».", Mint);
-        if (!_brain.Ready) _paper.Add("Напишешь «ключ», подключим нейросеть. Тогда поговорим, и смогу сам поработать мышью.", Dim);
+        if (!_brain.Ready && _gate.Talks != true)
+            _paper.Add("Ключ не нужен. Могу поговорить, написать документ или страничку, сделать дело в программе мышью.", Dim);
         Hint("Напиши Тропо…");
         // Прошлый раз выключили посреди шага: Engine расскажет, что вышло на самом деле.
         if (!_demo && File.Exists(Path.Combine(Kit.Home, "journal.jsonl"))) Start(() =>
@@ -1074,26 +1079,47 @@ sealed class Nook : Form, IScreen, IHere
 
     volatile bool _brainBusy, _halted;
 
+    internal static Brain Mind(Brain brain, Brain ours) => brain.Ready || brain.Unavailable ? brain : ours;
+
     void Begin(string text)
     {
         _halo.Hide();
         if (_working) return;
         _here.Begin(text);
         _brain.Load();   // ключ могли сменить в терминале
-        if (_brain.Ready)
+        bool own = _brain.Ready, unavailable = _brain.Unavailable;
+        if (!own && !unavailable) _gate.Load();
+        _chosenMind = Mind(_brain, _ours);
+        if (own)
         {
             string who = _brain.Local
                 ? "Список останется на этом компьютере."
                 : $"Список увидит сервис {_brain.Host}.";
             _here.Network(AskHere, who);
         }
+        else if (!unavailable && _gate.Open && _gate.Talks == null)
+        {
+            _here.Network(AskHere, "Надписи окна уйдут через наш сервер к сторонней нейросети: список кнопок и текстов.", () =>
+            {
+                if (Agree(Gate.TalkQuestion)) { _gate.AllowTalk(true); return true; }
+                _gate.AllowTalk(false);
+                Say("Хорошо, больше не спрошу. Передумаешь: напиши «ключ».", Tone.Warn);
+                return false;
+            });
+        }
+        else if (!unavailable && _gate.Talks == true)
+            _here.Network(AskHere, "Надписи окна уйдут через наш сервер к сторонней нейросети: список кнопок и текстов.");
         else _here.Network(null, "");
         _paper.Wipe();
         _paper.Add("› " + Memory.Hide(text), Dim);
         if (_updates?.Hear(text) == true) return;
         Start(() =>
         {
-            var chat = new Chat(this, _brain, new Memory(Path.Combine(Kit.Home, "memory.json")), new Reach(_reminders), Repair, Drive, () => Chat.Facts(DateTime.Now, Gauges.Words(_rows)), Puzzle, _here);
+            _gate.Load();   // разговор могли включить или выключить в другом окне
+            Brain chosen = Mind(_brain, _ours);
+            _chosenMind = chosen;
+            var chat = new Chat(this, chosen, new Memory(Path.Combine(Kit.Home, "memory.json")), new Reach(_reminders), Repair, Drive,
+                () => Chat.Facts(DateTime.Now, Gauges.Words(_rows)), Puzzle, _here, stopped: () => _halted || _closing);
             return chat.Hear(text);
         });
     }
@@ -1129,7 +1155,8 @@ sealed class Nook : Form, IScreen, IHere
     {
         if (wish.Intent == Intent.Malysh) Say("Я уже тут.");
         else if (wish.Intent == Intent.Help) Say("Пиши обычными словами:\n• открой калькулятор, папку загрузки, сайт\n• громкость 30, пауза, следующий трек\n• таймер 10 минут, напомни через час позвонить\n• нет звука, нет интернета, мало места, проверь компьютер\n• поставь vlc, отмени, история"
-            + (_brain.Ready ? "\n• сделай: любое дело в программах, я возьму мышь" : "\n• ключ: подключит нейросеть, тогда поговорим и поработаю мышью"));
+            + "\n• сделай: любое дело в программах, я возьму мышь"
+            + (_brain.Ready ? "" : "\n• ключ: подключит нейросеть. Разговаривать и работать мышью можно и через наш сервер"));
         else Fixer().Act(wish);
     }
 
@@ -1137,8 +1164,9 @@ sealed class Nook : Form, IScreen, IHere
     {
         if (_kit == null)
         {
-            _kit = new Kit(this, _brain, Kit.Gate());
-            _kit.Talk.Lost = "Такое пока не умею. Могу открыть программу, папку или сайт, поставить громкость и таймер, починить звук и интернет, поставить программу. Поговорить и поработать мышью смогу со своей нейросетью: «ключ».";
+            _kit = new Kit(this, _brain, _gate);
+            _kit.Talk.Lost = "Такое пока не умею. Могу открыть программу, папку или сайт, поставить громкость и таймер, "
+                + "починить звук и интернет, поставить программу. Разговаривать и работать мышью смогу через наш сервер или со своей нейросетью: «ключ».";
         }
         return _kit.Talk;
     }
@@ -1149,9 +1177,18 @@ sealed class Nook : Form, IScreen, IHere
     Reply AskHere(List<object> talk, object[] tools)
     {
         if (_closing || _halted) throw new StopException("Я остановился.");
-        if (!_brain.Ready || _brain.Forgotten) throw new StopException("Ключ забыли в другом окне, поэтому остановился.");
+        Brain mind = _chosenMind ?? Mind(_brain, _ours);
+        if (mind.Server == null)
+        {
+            if (!mind.Ready || mind.Forgotten) throw new StopException("Ключ забыли в другом окне, поэтому остановился.");
+        }
+        else
+        {
+            _gate.Load();
+            if (_gate.Talks != true) throw new StopException("Ключ забыли в другом окне, поэтому остановился.");
+        }
         _brainBusy = true;
-        try { return _brain.Ask(talk, tools); }
+        try { return mind.Ask(talk, tools); }
         finally { _brainBusy = false; }
     }
 
@@ -1190,6 +1227,7 @@ sealed class Nook : Form, IScreen, IHere
 
     Result Drive(string task)
     {
+        Brain mind = _chosenMind ?? Mind(_brain, _ours);
         ((IHere)this).Hide();
         Later(() =>
         {
@@ -1198,9 +1236,33 @@ sealed class Nook : Form, IScreen, IHere
             _paper.Add("› " + task, Dim);
         });
         _brainBusy = true;
-        IntPtr me = (IntPtr)Invoke(new Func<IntPtr>(() => Handle));
-        using var room = new Room(this, me, _brain.Cancel) { Cancelled = () => _halted || _closing };
-        return new Work(room, (talk, tools) => _brain.Forgotten ? throw new StopException("Ключ забыли в другом окне, поэтому остановился.") : room.Run(() => _brain.Ask(talk, tools)), room.Rest).Run(task);
+        try
+        {
+            bool ours = mind.Server != null;
+            Gate watch = ours && _gate.FilePath != "" ? new Gate(_gate.FilePath) : _gate;
+            long checkedAt = 0;
+            bool GateGone(bool force)
+            {
+                long now = Environment.TickCount;
+                if (force || unchecked(now - checkedAt) < 0 || unchecked(now - checkedAt) >= 500)
+                {
+                    watch.Load();
+                    checkedAt = now;
+                }
+                return watch.Talks != true || watch.StopRequested();
+            }
+            IntPtr me = (IntPtr)Invoke(new Func<IntPtr>(() => Handle));
+            using var room = new Room(this, me, mind.Cancel)
+            {
+                Cancelled = () => _halted || _closing || ours && GateGone(false),
+            };
+            return new Work(room, (talk, tools) =>
+            {
+                if (ours ? GateGone(true) : mind.Forgotten) throw new StopException("Ключ забыли в другом окне, поэтому остановился.");
+                return room.Run(() => mind.Ask(talk, tools));
+            }, room.Rest, gate: ours).Run(task);
+        }
+        finally { _brainBusy = false; }
     }
 
     void Halt()
@@ -1209,6 +1271,7 @@ sealed class Nook : Form, IScreen, IHere
         _halo.Hide();
         _voice.Cancel();
         _brain.Cancel();
+        _ours.Cancel();
         Give(null);
     }
 

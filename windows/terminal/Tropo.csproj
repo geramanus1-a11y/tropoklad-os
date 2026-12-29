@@ -9,7 +9,7 @@
     <Prefer32Bit>false</Prefer32Bit>
     <AssemblyName>Tropo</AssemblyName>
     <RootNamespace>Tropo.Terminal</RootNamespace>
-    <Version>0.2.2</Version>
+    <Version>0.3.0</Version>
     <AssemblyTitle>Тропо</AssemblyTitle>
     <Product>Тропо</Product>
     <Company>Тропоклад</Company>
@@ -30,6 +30,7 @@
   <ItemGroup>
     <Reference Include="Accessibility" />
     <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
     <Reference Include="System.Management" />
     <Reference Include="System.Security" />
     <Reference Include="System.ServiceProcess" />

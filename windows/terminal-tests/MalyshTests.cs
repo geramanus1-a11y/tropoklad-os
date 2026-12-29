@@ -169,6 +169,35 @@ static class MalyshTests
             Same("http://192.168.0.1/", Reach.Address("http://192.168.0.1", "открой 192.168.0.1"));
         });
 
+        check("малыш: открываю только сайты и местные страницы", () =>
+        {
+            Same("http", Reach.Query(new Uri("http://example.com/a")));
+            Same("https", Reach.Query(new Uri("https://example.com/a")));
+            Same("https", Reach.Query(new Uri("file:///C:/Docs/a.html")));
+            Same("https", Reach.Query(new Uri("file:///C:/Docs/a.HTM")));
+            foreach (string bad in new[] { "ftp://example.com/a", "javascript:alert(1)", "file:///C:/Windows/notepad.exe", "file://server/share/a.html" })
+            {
+                bool thrown = false;
+                try { Reach.Query(new Uri(bad)); }
+                catch (TropoException e) { thrown = true; Has("http", e.Message); }
+                if (!thrown) throw new Exception("пустил " + bad);
+            }
+            string dir = Path.Combine(folder, "programs");
+            Directory.CreateDirectory(dir);
+            string exe = Path.Combine(dir, "browser.exe"), com = Path.Combine(dir, "browser.com");
+            File.WriteAllBytes(exe, new byte[] { 0 });
+            File.WriteAllBytes(com, new byte[] { 0 });
+            Same(true, Reach.ProgramFile(exe));
+            Same(false, Reach.ProgramFile(com));
+            Same(false, Reach.ProgramFile(Path.Combine(dir, "нет.exe")));
+            foreach (string name in new[] { "OpenWith.exe", "LaunchWinApp.exe" })
+            {
+                string path = Path.Combine(dir, name);
+                File.WriteAllBytes(path, new byte[] { 0 });
+                Same(false, Reach.ProgramFile(path));
+            }
+        });
+
         check("малыш: напоминания помнит и отдаёт один раз", () =>
         {
             DateTimeOffset now = DateTimeOffset.Now;
@@ -3153,6 +3182,78 @@ static class MalyshTests
             Same("нажал:140,215|нажал:140,115|печатал:bilety|нажал:140,215", string.Join("|", room.Did));
         });
 
+        check("агент: через шлюз работает без картинок с первого запроса", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Chrome, Things = new() { FakeRoom.T("Button", "Далее") } };
+            int asks = 0;
+            Result r = new Work(room, (messages, _) =>
+            {
+                asks++;
+                string all = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(messages.ToArray());
+                No("image_url", all);
+                No("data:image", all);
+                return Say(Do("human", ("why", "дальше ты")));
+            }, _ => { }, gate: true).Run("жми");
+            Same("дальше ты", r.Said);
+            Same(1, asks);
+        });
+
+        check("агент: через шлюз запрос не больше 46000 байт и держит пару вызовов", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note };
+            room.Things.Add(FakeRoom.T("Button", "Далее", new string('я', 180), y: 10));
+            for (int i = 1; i < 80; i++) room.Things.Add(FakeRoom.T("Button", "Кнопка " + i, new string('я', 180), y: i * 10));
+            string task = "найди WORD123 " + new string('ж', 10000);
+            var sizes = new List<int>();
+            var seen = new List<string>();
+            Result r = new Work(room, (messages, tools) =>
+            {
+                var list = messages.ToList();
+                sizes.Add(Brain.GateBytes(list, tools));
+                string all = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(list.ToArray());
+                seen.Add(all);
+                if (sizes.Count == 1) return Say(Do("click", ("number", 1)));
+                if (sizes.Count == 2) return Say(Do("click", ("number", 1)));
+                return Say(Do("human", ("why", "хватит")));
+            }, _ => { }, gate: true).Run(task);
+            Same("хватит", r.Said);
+            foreach (int size in sizes)
+                if (size > 46000) throw new Exception("запрос больше предела: " + size);
+            if (sizes.Count < 2) throw new Exception("агент не сделал шаг");
+            foreach (string all in seen) Has("WORD123", all);
+            Has("tool_call_id", seen.Last());
+            bool shortened = false;
+            foreach (string all in seen) if (all.Contains("обрезано")) shortened = true;
+            if (!shortened) throw new Exception("вид не сокращён");
+        });
+
+        check("агент: лимит кончился посреди работы, говорит что успел", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note, Things = new() { FakeRoom.T("Button", "Далее") } };
+            int asks = 0;
+            Result r = new Work(room, (messages, tools) =>
+            {
+                asks++;
+                if (asks == 1) return Say(Do("click", ("number", 1)));
+                throw new TropoException("На сегодня вопросы к нейросети кончились. Снова смогу в 14:30.");
+            }, _ => { }, gate: true).Run("нажми");
+            Same(false, r.Ok);
+            Has("14:30", r.Said);
+            Has("нажал", r.Said);
+        });
+
+        check("агент: оборванный ответ через шлюз не глотается", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note, Things = new() { FakeRoom.T("Button", "Далее") } };
+            bool cut = false;
+            try
+            {
+                new Work(room, (messages, tools) => throw new UnfinishedException(), _ => { }, gate: true).Run("нажми");
+            }
+            catch (UnfinishedException) { cut = true; }
+            Same(true, cut);
+        });
+
         // ---------- разговор
 
         (bool Ok, FakeScreen Screen, FakeReach Reach, List<string> Did) Talk(string text, string[] answers, bool brain = false, int apps = 1)
@@ -3349,6 +3450,157 @@ static class MalyshTests
             // Болтовня и вопросы о прошлом остаются как есть.
             Has("Включить музыку?", With("скучно мне", Says("Бывает. Включить музыку?")).Screen.All);
             Has("Открыл калькулятор", With("чем занимался?", Says("Открыл калькулятор."), Says("нет")).Screen.All);
+        });
+
+        check("малыш: после отказа мыши остальные вызовы не трогаем", () =>
+        {
+            const string two = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+                + "{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"use_computer\",\"arguments\":\"{\\\"task\\\":\\\"нажми\\\"}\"}},"
+                + "{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"open_site\",\"arguments\":\"{\\\"url\\\":\\\"https://ya.ru\\\"}\"}}]}}]}";
+            using var server = new FakeService(new[] { two });
+            var screen = new FakeScreen("нет");
+            var reach = new FakeReach { Apps = 0 };
+            var mind = new Brain("");
+            mind.Use(server.Address, "проба", "");
+            bool worked = false;
+            var chat = new Chat(screen, mind, new Memory(Path.Combine(folder, "mouse-stop.json")), reach, _ => { },
+                _ => { worked = true; return new("Сделал."); }, () => "");
+            Same(true, chat.Hear("расскажи шутку"));
+            Same(false, worked);
+            Same(0, reach.Did.Count);
+            Has("Хорошо, мышь не трогаю.", screen.All);
+            Same(Tone.Plain, screen.Tones.Last());
+        });
+
+        check("малыш: стоп перед повтором и перед каждым вызовом", () =>
+        {
+            const string promise = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Сейчас открою калькулятор.\"}}]}";
+            using var server = new FakeService(new[] { promise });
+            var screen = new FakeScreen();
+            var mind = new Brain("");
+            mind.Use(server.Address, "проба", "");
+            var chat = new Chat(screen, mind, new Memory(Path.Combine(folder, "stop-think.json")), new FakeReach(), _ => { },
+                _ => new("Сделал."), () => "", gate: null, stopped: () => true);
+            Same(false, chat.Hear("расскажи шутку"));
+            Same(1, server.Asked.Count);
+            Has("Я остановился.", screen.All);
+
+            const string calls = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+                + "{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"open_site\",\"arguments\":\"{\\\"url\\\":\\\"https://ya.ru\\\"}\"}},"
+                + "{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"open_site\",\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\"}\"}}]}}]}";
+            using var second = new FakeService(new[] { calls });
+            var screen2 = new FakeScreen();
+            var reach = new FakeReach { Apps = 0 };
+            var mind2 = new Brain("");
+            mind2.Use(second.Address, "проба", "");
+            int checks = 0;
+            var chat2 = new Chat(screen2, mind2, new Memory(Path.Combine(folder, "stop-do.json")), reach, _ => { },
+                _ => new("Сделал."), () => "", gate: null, stopped: () => ++checks >= 2);
+            Same(false, chat2.Hear("расскажи шутку"));
+            Same(1, reach.Did.Count);
+            Has("Я остановился.", screen2.All);
+        });
+
+        check("агент: сжатие вида не режет номера, заголовок и пары", () =>
+        {
+            const int count = 150;
+            var items = new List<Thing>();
+            var names = new List<string>();
+            for (int i = 1; i <= count; i++)
+            {
+                string name = "Имя " + i.ToString("000") + " " + new string('я', 70);
+                names.Add(name);
+                items.Add(FakeRoom.T("Button", name, y: 100 + i));
+            }
+            var room = new FakeRoom { Exe = FakeRoom.Note, Title = "Заголовок " + new string('О', 80), Things = items };
+            string shown = "";
+            int rounds = 0;
+            var work = new Work(room, (messages, tools) =>
+            {
+                if (rounds++ == 0)
+                {
+                    shown = string.Join("\n", messages.OfType<Dictionary<string, object>>()
+                        .Where(m => m.TryGetValue("content", out object? value) && value is string)
+                        .Select(m => (string)m["content"]!));
+                    if (Brain.GateBytes(messages, tools) > 46000) throw new Exception("вид не влез");
+                }
+                return Say(Do("human", ("why", "хватит")));
+            }, _ => { }, gate: true);
+            Same("хватит", work.Run("посмотри окно").Said);
+            Has("Окно «" + room.Title + "»", shown);
+            string[] lines = shown.Split('\n');
+            for (int i = 1; i <= count; i++)
+            {
+                string needle = "кнопка " + i + ".«";
+                string[] found = lines.Where(l => l.IndexOf(needle, StringComparison.Ordinal) >= 0).ToArray();
+                if (found.Length != 1) throw new Exception($"номер {i} встречается {found.Length} раз");
+                int at = found[0].IndexOf(needle, StringComparison.Ordinal) + needle.Length;
+                string rest = found[0].Substring(at);
+                int cut = rest.IndexOf("…обрезано", StringComparison.Ordinal);
+                if (cut >= 0) rest = rest.Substring(0, cut);
+                int quote = rest.IndexOf('»');
+                if (quote >= 0) rest = rest.Substring(0, quote);
+                if (rest.Length < 5) throw new Exception("имя исчезло: " + found[0]);
+                if (!names[i - 1].StartsWith(rest, StringComparison.Ordinal)) throw new Exception("имя не то: " + found[0]);
+            }
+        });
+
+        check("агент: даже в самом тесном запросе номера и пометки целы", () =>
+        {
+            const int count = 300;
+            var work = new Work(new FakeRoom(), (_, _) => throw new TropoException("не надо"), _ => { }, gate: true);
+            int fitted = 0, tight = 0;
+            for (int filler = 0; filler < 46000; filler += 500)
+            {
+                var view = new global::Tropo.Terminal.Malysh.Work.Seen
+                {
+                    ["role"] = "user",
+                    ["content"] = string.Join("\n", Enumerable.Range(1, count).Select(i => $"строка списка {i}.«{(char)('а' + i % 32)}{new string('я', 40)}», вкл, недоступно")),
+                };
+                var talk = new List<object> { new Dictionary<string, object> { ["role"] = "system", ["content"] = new string('x', filler) }, view };
+                try { work.Fit(talk); }
+                catch (StopException) { break; }
+                fitted++;
+                string[] lines = ((string)view["content"]).Split('\n');
+                Same(count, lines.Length);
+                for (int i = 1; i <= count; i++)
+                {
+                    string line = lines[i - 1];
+                    if (!line.StartsWith($"строка списка {i}.«{(char)('а' + i % 32)}", StringComparison.Ordinal)) throw new Exception("номер или имя не то: " + line);
+                    if (!line.Contains(", вкл, недоступно")) throw new Exception("пометка пропала: " + line);
+                }
+                if (lines[0].IndexOf("яяяяя", StringComparison.Ordinal) < 0) tight++;
+            }
+            if (fitted < 3 || tight == 0) throw new Exception($"до самого предела не дошли: {fitted}, {tight}");
+        });
+
+        check("агент: в «Успел» попадают все сделанные шаги, а пропущенные нет", () =>
+        {
+            var room = new FakeRoom { Exe = FakeRoom.Note };
+            var script = new Queue<Reply>(new[]
+            {
+                Say(Do("open_app", ("name", "Калькулятор")), Do("open_site", ("url", "https://ya.ru"))),
+                Say(Do("open_site", ("url", "https://ya.ru"))),
+                Say(Do("open_settings", ("page", "ночной свет"))),
+                Say(Do("switch_to", ("name", "desktop"))),
+            });
+            var work = new Work(room, (messages, tools) => script.Count > 0 ? script.Dequeue() : throw new TropoException("стоп"), _ => { });
+            Result result = work.Run("открой калькулятор, сайт ya.ru, ночной свет и рабочий стол");
+            Same(false, result.Ok);
+            Has("Успел:", result.Said);
+            Has("открыл Калькулятор", result.Said);
+            Same(1, result.Said.Split(new[] { "открыл сайт https://ya.ru" }, StringSplitOptions.None).Length - 1);
+            Has("открыл настройки", result.Said);
+            Has("перешёл в desktop", result.Said);
+
+            const string Explorer = @"C:\Windows\explorer.exe";
+            Thing field = new(Explorer, "Edit", "", "Имя", new Rectangle(100, 100, 80, 30)) { Text = "Новая папка", Rename = true };
+            var renameRoom = new FakeRoom { Exe = Explorer, Things = new() { field }, Cursor = field };
+            var renameScript = new Queue<Reply>(new[] { Say(Do("type", ("text", "Отчёты"))) });
+            var renameWork = new Work(renameRoom, (messages, tools) => renameScript.Count > 0 ? renameScript.Dequeue() : throw new TropoException("стоп"), _ => { });
+            Result renamed = renameWork.Run("переименуй папку");
+            Has("Успел:", renamed.Said);
+            Has("напечатал", renamed.Said);
         });
 
         check("малыш: зовут из терминала", () =>

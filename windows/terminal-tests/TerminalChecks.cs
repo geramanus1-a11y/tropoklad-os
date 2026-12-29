@@ -430,14 +430,15 @@ static class TerminalChecks
 
         talk.Hear("ключ");
         Check(screen.Question.Contains(details)
-            && screen.Question.Contains("сторонней нейросети")
+            && screen.Question.Contains("сторонняя нейросеть")
             && screen.Question.Contains("забудь ключ")
+            && screen.Question.Contains("последние дела")
             && !screen.Question.Contains("отпечаток"),
             "подключение по команде объясняет то же самое");
 
-        Check(gate.Agreed == true
-            && screen.Last == "Готово. Если сам не пойму просьбу, спрошу нейросеть. Выключить: «забудь ключ».",
-            "после согласия объяснили, когда спросим нейросеть");
+        Check(gate.Agreed == true && gate.Talks == true
+            && screen.Last == "Готово, теперь можем и поговорить. Выключить: «забудь ключ».",
+            "после согласия объяснили, что теперь можем поговорить");
     }
 
     static void GateFileWording(string dir)

@@ -44,6 +44,7 @@ public sealed class Memory
     readonly string _file;
     List<string[]> _turns = new();
     List<string> _notes = new();
+    string _last = "";
 
     public Memory(string file)
     {
@@ -52,12 +53,28 @@ public sealed class Memory
         {
             if (!File.Exists(file)) return;
             var data = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
-            _turns = ((System.Collections.ArrayList)data["turns"]).Cast<System.Collections.ArrayList>().Select(t => t.Cast<string>().ToArray()).Where(t => t.Length > 1).ToList();
-            _notes = ((System.Collections.ArrayList)data["notes"]).Cast<string>().ToList();
+            if (data.TryGetValue("turns", out object? rawTurns) && rawTurns is System.Collections.ArrayList turns)
+                _turns = turns.Cast<System.Collections.ArrayList>().Select(t => t.Cast<string>().ToArray()).Where(t => t.Length > 1).ToList();
+            if (data.TryGetValue("notes", out object? rawNotes) && rawNotes is System.Collections.ArrayList notes)
+                _notes = notes.Cast<string>().ToList();
+            if (data.TryGetValue("lastFile", out object? last)) _last = last as string ?? "";
         }
         // Файл испорчен: живём с чистой памятью, это не повод молчать.
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException
-            or KeyNotFoundException or InvalidCastException or NullReferenceException) { (_turns, _notes) = (new(), new()); }
+            or KeyNotFoundException or InvalidCastException or NullReferenceException or FormatException) { (_turns, _notes, _last) = (new(), new(), ""); }
+    }
+
+    /// <summary>Путь последнего написанного файла. Пусто: ещё не писали.</summary>
+    public string LastFile
+    {
+        get => _last;
+        set
+        {
+            string path = value ?? "";
+            if (path == _last) return;
+            _last = path;
+            Save();
+        }
     }
 
     public IReadOnlyList<string> About => _notes;
@@ -152,6 +169,7 @@ public sealed class Memory
             said = _notes.Count > 0 ? "Забыл всё: и разговор, и заметки о тебе." : "Забыл весь разговор. Заметок о тебе и не было.";
             _turns.Clear();
             _notes.Clear();
+            _last = "";
         }
         else if (Talk.IsMatch(what))
         {
@@ -179,7 +197,10 @@ public sealed class Memory
         try
         {
             string fresh = _file + ".new";
-            File.WriteAllText(fresh, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new Dictionary<string, object> { ["turns"] = _turns, ["notes"] = _notes }), new UTF8Encoding(false));
+            File.WriteAllText(fresh, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new Dictionary<string, object>
+            {
+                ["turns"] = _turns, ["notes"] = _notes, ["lastFile"] = _last,
+            }), new UTF8Encoding(false));
             if (File.Exists(_file)) File.Replace(fresh, _file, null);
             else File.Move(fresh, _file);
         }

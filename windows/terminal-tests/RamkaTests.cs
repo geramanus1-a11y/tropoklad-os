@@ -318,6 +318,41 @@ static class RamkaTests
             Same(1, t.Eyes.Shows);
             Has("без снимка", t.Question);
             Has("Список увидит сервис Пример.", t.Question);
+            Has("Спросить нейросеть?", t.Question);
+            No("твою нейросеть", t.Question);
+        });
+
+        check("Согласие на разговор спрашивается до своего вопроса", () =>
+        {
+            var t = new Talk();
+            bool first = false;
+            int consent = 0;
+            t.Here.Network((talk, tools) =>
+            {
+                Same(1, t.Agrees);
+                t.Sends++;
+                return Pick(1);
+            }, "Список увидит сервис Пример.", () =>
+            {
+                consent++;
+                first = t.Agrees == 0;
+                return true;
+            });
+            Same(true, t.Answer("где тут кнопка записи").Ok);
+            Same(true, first);
+            Same(1, consent);
+            Same(1, t.Agrees);
+            Same(1, t.Sends);
+        });
+
+        check("Отказ на разговор не спрашивает про показ", () =>
+        {
+            var t = new Talk();
+            t.Here.Network((talk, tools) => throw new Exception("отправил"), "Список увидит сервис Пример.", () => false);
+            Result r = t.Answer("где тут кнопка записи");
+            Same("Хорошо, ничего не отправил.", r.Said);
+            Same(0, t.Agrees);
+            Same(0, t.Sends);
         });
 
         check("После отказа ни отправки, ни рамки", () =>

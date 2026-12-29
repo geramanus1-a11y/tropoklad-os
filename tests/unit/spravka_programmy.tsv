@@ -1,0 +1,26 @@
+программа	название по-русски	что это	клавиши
+org.kde.ark	Ark	Архиватор	
+org.kde.dolphin	Dolphin	Диспетчер файлов	Meta+E
+org.kde.elisa	Elisa	Музыкальный проигрыватель	
+org.kde.filelight	Filelight	Использование дисков	
+org.kde.gwenview	Gwenview	Приложение для просмотра изображений	
+org.kde.haruna	Haruna	Медиапроигрыватель	
+org.kde.kate	Kate	Улучшенный текстовый редактор	
+org.kde.kcalc	KCalc	Инженерный калькулятор	Calculator
+org.kde.kdeconnect.app	KDE Connect	Синхронизация с мобильным устройством	
+org.kde.kdeconnect.nonplasma	Индикатор KDE Connect		
+org.kde.kdeconnect.sms	KDE Connect SMS	Обмен текстовыми сообщениями	
+org.kde.kfind	KFind	Поиск файлов и папок	
+org.kde.khelpcenter	Центр справки	Центр справки	
+org.kde.kinfocenter	Информация о системе	Информация о системе	
+org.kde.kmenuedit	Редактор меню	Редактор меню	
+org.kde.konsole	Konsole	Терминал	Ctrl+Alt+T
+org.kde.ksystemlog	KSystemLog	Просмотр системных журналов	
+org.kde.kwalletmanager	KWalletManager	Диспетчер паролей	
+org.kde.kwrite	KWrite	Текстовый редактор	
+org.kde.okular	Okular	Просмотр документов	
+org.kde.plasma-systemmonitor	Системный монитор	Системный монитор	Meta+Esc
+org.kde.plasma.emojier	Панель выбора эмодзи	Панель выбора эмодзи	Meta+.,Meta+Ctrl+Alt+Shift+Space
+org.kde.skanlite	Skanlite	Сканирование изображений	
+org.kde.spectacle	Spectacle	Создание снимков экрана	Print,Meta+Shift+S
+org.kde.yakuake	Yakuake	Выпадающий терминал	

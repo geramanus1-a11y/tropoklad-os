@@ -9,9 +9,33 @@ using Tropo.Terminal;
 
 // Проверки логики без окна и без изменений в системе. Код выхода: сколько проверок не прошло.
 if (args.Length > 3 && args[0] == "--shlyuz") return GateTests.Live(args);
+if (args.Length == 4 && args[0] == "--razgovor") return GateTests.LiveTalk(args);
 if (args.Length == 1 && args[0] is "--pairs" or "--pairs-holdout") return KnopkiTests.Ambiguity(args[0] == "--pairs-holdout");
 if (args.Length == 1 && args[0] is "--train" or "--holdout") return KnopkiTests.Measure(args[0] == "--holdout");
 if (args.Length == 2 && args[0] == "--nadpisi") return NadpisiTests.Measure(args[1], Console.WriteLine).Passed;
+if (args.Length == 1 && args[0] == "--rol")
+{
+    Console.OutputEncoding = new UTF8Encoding(false);
+    var json = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+    var roles = new List<object>
+    {
+        new Dictionary<string, object> { ["rol"] = Tropo.Terminal.Malysh.Chat.Role, ["hvost"] = true },
+        new Dictionary<string, object> { ["rol"] = Tropo.Terminal.Malysh.Chat.Pick, ["hvost"] = false },
+        new Dictionary<string, object> { ["rol"] = Tropo.Terminal.Malysh.Work.Role, ["hvost"] = true },
+        new Dictionary<string, object> { ["rol"] = Tropo.Terminal.Malysh.Here.Role, ["hvost"] = false },
+        new Dictionary<string, object> { ["rol"] = Tropo.Terminal.Malysh.Writer.Role, ["hvost"] = false },
+    };
+    var tools = new List<object>();
+    var seen = new HashSet<string>();
+    foreach (object[] group in new[] { Tropo.Terminal.Malysh.Chat.Tools, Tropo.Terminal.Malysh.Work.Tools, Tropo.Terminal.Malysh.Here.Tools })
+        foreach (object tool in group)
+        {
+            string text = json.Serialize(tool);
+            if (seen.Add(text)) tools.Add(tool);
+        }
+    Console.WriteLine(json.Serialize(new Dictionary<string, object> { ["roli"] = roles, ["instrumenty"] = tools }));
+    return 0;
+}
 string folder = Path.Combine(Path.GetTempPath(), "tropo-terminal-" + Guid.NewGuid().ToString("N"));
 string file = Path.Combine(folder, "journal.jsonl");
 int failed = 0, passed = 0;
@@ -794,6 +818,7 @@ Check("два окна: замок только на время дела, а м�
     using (Kit.Alone(gate, 0)) { }
 });
 
+WriterTests.Run(Check, folder);
 MalyshTests.Run(Check, folder);
 StolTests.Run(Check);
 KnopkiTests.Run(Check);
